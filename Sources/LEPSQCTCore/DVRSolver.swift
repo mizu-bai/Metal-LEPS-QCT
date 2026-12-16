@@ -18,6 +18,10 @@ public struct DiatomicState {
 public struct DVRState {
     public let rGrid: [Double]
     public let energies: [Double]
+    // LAPACK dsyev_ returns eigenvectors in column-major order, so eigenstate
+    // v at grid index i is wavefunctions[v * rGrid.count + i]. Each column is
+    // scaled by 1 / sqrt(dr) so it is normalized on the grid:
+    // sum_i |psi_v(r_i)|^2 * dr == 1.
     public let wavefunctions: [Double]
 }
 

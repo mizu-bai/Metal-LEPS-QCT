@@ -31,7 +31,8 @@ swift run Metal-LEPS-QCT --b 0.0
 # rotating BC reactant (J = 5), reproducible seed
 swift run Metal-LEPS-QCT --J 5 --seed 42
 
-# validation figures (writes qct_validation.png and dvr_wkb_comparison.png)
+# validation figures (writes qct_validation.png, dvr_wkb_comparison.png,
+# and bmax_convergence.png)
 swift run PlotTool
 ```
 
@@ -72,7 +73,7 @@ conservation diagnostics (`Max |dE|`, `RMS dE`, `Max |dP|`, `Max |dL|`).
 | `LEPSQCTCore` | Reusable library product: LEPS potential, Velocity Verlet integrator, DVR/WKB solvers, initial-state sampler, trajectory analysis, typed errors |
 | `MetalCompilePlugin` | SwiftPM build-tool plugin that compiles the `.metal` shaders |
 | `Metal-LEPS-QCT` | Seeded command-line QCT driver (zero external dependencies) |
-| `PlotTool` | Swift Charts figures: WKB levels on the Morse curve, sampled bond-length histograms vs. microcanonical theory, DVR/WKB comparison |
+| `PlotTool` | Swift Charts figures: WKB levels on the Morse curve, sampled bond-length histograms vs. microcanonical theory, DVR/WKB comparison, GPU opacity `P(b)` and `b_max` cross-section convergence |
 | `Metal-LEPS-QCTTests` | swift-testing suites: quantization oracles, GPU physics, API safety, QCT observables |
 
 **Shader compilation.** Under plain `swift build`, SwiftPM only copies raw `.metal`

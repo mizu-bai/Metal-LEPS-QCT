@@ -115,6 +115,62 @@ struct DVRSolverTests {
 
         #expect(abs(energy - morseEigenenergy(v)) < 1.0e-5)
     }
+
+    // Column-major eigenvector layout and grid normalization on the Morse
+    // curve. The box reaches down to 0.18 Angstrom so both eigenstates have
+    // decayed well below the edge tolerances at the repulsive-wall boundary.
+    @Test("Morse wavefunctions are column-major, normalized, and carry v nodes", arguments: [0, 8])
+    func morseWavefunctionLayout(v: Int) throws {
+        let rMin = 0.18 * AtomicUnits.angstromToBohr
+        let rMax = 6.0 * AtomicUnits.angstromToBohr
+        let pointCount = 800
+        let dr = (rMax - rMin) / Double(pointCount - 1)
+        let rGrid = try makeDVRGrid(
+            rMin: rMin - dr,
+            rMax: rMax + dr,
+            interiorCount: pointCount
+        )
+
+        let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
+        let (_, dvr) = try dvrSolve(
+            diatomicState: state,
+            rGrid: rGrid,
+            vGrid: rGrid.map(morsePotential)
+        )
+
+        // LAPACK dsyev_ stores eigenvectors column-major: eigenstate v at grid
+        // index i lives at wavefunctions[v * pointCount + i]
+        let psi = (0..<pointCount).map { dvr.wavefunctions[v * pointCount + $0] }
+
+        // normalization on the grid: sum_i |psi_v(r_i)|^2 * dr == 1
+        let norm = psi.reduce(0.0) { $0 + $1 * $1 } * dr
+        #expect(abs(norm - 1.0) < 1.0e-10)
+
+        // both eigenstates vanish at the grid edges
+        let edgeTolerance = v == 0 ? 1.0e-6 : 1.0e-4
+        #expect(abs(psi[0]) < edgeTolerance)
+        #expect(abs(psi[pointCount - 1]) < edgeTolerance)
+
+        // interior sign changes equal v (v + 1 lobes); skip the numerical-noise
+        // floor in the deep forbidden tail where the true amplitude is ~0
+        var signChanges = 0
+        var lastSign = 0
+        for value in psi where abs(value) > 1.0e-8 {
+            let sign = value > 0.0 ? 1 : -1
+            if lastSign != 0 && sign != lastSign {
+                signChanges += 1
+            }
+            lastSign = sign
+        }
+        #expect(signChanges == v)
+
+        if v == 0 {
+            // the nodeless ground state peaks near r_e
+            let peakIndex = psi.enumerated()
+                .max(by: { abs($0.element) < abs($1.element) })!.offset
+            #expect(abs(rGrid[peakIndex] - morseRe) < 0.05 * AtomicUnits.angstromToBohr)
+        }
+    }
 }
 
 @Suite("WKB solver")

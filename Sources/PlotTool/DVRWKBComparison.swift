@@ -107,8 +107,8 @@ private enum ComparisonData {
         var maxPsi2 = 0.0
         for v in [0, 8] {
             for i in 0..<dvrPointCount {
-                let psi2 = dvr.wavefunctions[i * dvrPointCount + v]
-                    * dvr.wavefunctions[i * dvrPointCount + v]
+                let psi2 = dvr.wavefunctions[v * dvrPointCount + i]
+                    * dvr.wavefunctions[v * dvrPointCount + i]
                 if v == 0 {
                     maxPsi2 = max(maxPsi2, psi2)
                 }
@@ -127,7 +127,7 @@ private enum ComparisonData {
                     continue
                 }
 
-                let psi = dvr.wavefunctions[i * dvrPointCount + v]
+                let psi = dvr.wavefunctions[v * dvrPointCount + i]
                 points.append(
                     DensityPoint(
                         id: points.count, r: rAngstrom,
@@ -138,38 +138,55 @@ private enum ComparisonData {
             }
         }
 
-        // WKB classical density P(r) ~ 1/sqrt(E - V_Langer), normalized
+        // WKB classical density P(r) ~ 1/sqrt(E - V_Langer), normalized. The
+        // smooth angle substitution r(theta) = rMid + rDiff * cos(theta) removes
+        // the 1/sqrt(0+) endpoint blow-up: the normalization integrand
+        // rDiff * sin(theta) / sqrt(E - V_eff) stays finite across [0, pi].
+        func vEffective(_ r: Double) -> Double {
+            morsePotentialHartree(rBohr: r, parameters: morseParameters)
+                + centrifugalLanger(J: 0.0, mu: comparisonMass, r: r)
+        }
+
         for (v, level) in [(0, level0), (8, level8)] {
             let series = "WKB P(r) v=\(v)"
             let energy = level.0.energy
-            let rIn = level.1.rIn
-            let rOut = level.1.rOut
+            let rMid = 0.5 * (level.1.rIn + level.1.rOut)
+            let rDiff = 0.5 * (level.1.rOut - level.1.rIn)
 
-            let steps = 1200
-            var density = [Double](repeating: 0.0, count: steps + 1)
+            // normalization integral over theta in [eps, pi - eps]
+            let eps = 1.0e-5
+            let normSteps = 2000
+            let dTheta = (Double.pi - 2.0 * eps) / Double(normSteps)
             var integral = 0.0
+            var previous = 0.0
 
-            for i in 0...steps {
-                let r = rIn + Double(i) / Double(steps) * (rOut - rIn)
-                let kinetic =
-                    energy
-                    - morsePotentialHartree(rBohr: r, parameters: morseParameters)
-                    - centrifugalLanger(J: 0.0, mu: comparisonMass, r: r)
-                density[i] = kinetic > 0.0 ? 1.0 / sqrt(kinetic) : 0.0
-
+            for i in 0...normSteps {
+                let theta = eps + Double(i) * dTheta
+                let r = rMid + rDiff * cos(theta)
+                let g = rDiff * sin(theta) / sqrt(max(energy - vEffective(r), 1.0e-14))
                 if i > 0 {
-                    integral += 0.5 * (density[i - 1] + density[i]) * ((rOut - rIn) / Double(steps))
+                    integral += 0.5 * (previous + g) * dTheta
                 }
+                previous = g
             }
 
-            for i in 0...steps {
-                let rAngstrom = (rIn + Double(i) / Double(steps) * (rOut - rIn))
-                    * AtomicUnits.bohrToAngstrom
+            // P(r) strictly inside (rIn, rOut), ordered by ascending r (theta
+            // descending from pi - 0.015 to 0.015) so LineMark draws a clean
+            // continuous curve without horizontal jump lines
+            let curveSteps = 600
+            let thetaLo = 0.015
+            let thetaHi = Double.pi - 0.015
+
+            for i in 0...curveSteps {
+                let theta = thetaHi - Double(i) / Double(curveSteps) * (thetaHi - thetaLo)
+                let r = rMid + rDiff * cos(theta)
+                let rAngstrom = r * AtomicUnits.bohrToAngstrom
                 if rAngstrom < 0.30 || rAngstrom > 2.60 {
                     continue
                 }
 
-                let height = min(density[i] / integral * scale, 11.5)
+                let density = 1.0 / sqrt(max(energy - vEffective(r), 1.0e-14))
+                let height = min(density / integral * scale, 11.5)
                 points.append(
                     DensityPoint(
                         id: points.count, r: rAngstrom,

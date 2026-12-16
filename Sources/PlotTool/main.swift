@@ -8,7 +8,7 @@ import SwiftUI
 //   right - bond-length histograms of sampled internal states for v = 0 and
 //           v = 8, overlaid with the microcanonical theory P(r) ~ 1/|v(r)|
 //
-// Usage: swift run PlotTool [validation.png [comparison.png]]
+// Usage: swift run PlotTool [validation.png [comparison.png [bmax.png]]]
 
 // H2 Morse curve shared with the comparison figure (morseParameters lives
 // in DVRWKBComparison.swift); energies in Hartree, lengths in bohr
@@ -143,22 +143,34 @@ private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
         counts[bin] += 1
     }
 
-    // normalize the classical density over (lo, hi) by trapezoid quadrature
+    // Normalize the classical density via the smooth angle substitution
+    // r(theta) = rMid + rDiff * cos(theta): the integrand
+    // g(theta) = rDiff * sin(theta) / sqrt(E - V_eff(r(theta))) stays finite at
+    // the turning points, avoiding the 1/sqrt(0+) blow-up of a uniform r grid.
+    let rMid = 0.5 * (lo + hi)
+    let rDiff = 0.5 * (hi - lo)
+    let energy = quantized.energy
+
+    func vEffective(_ r: Double) -> Double {
+        morsePotentialHartree(rBohr: r, parameters: morseParameters)
+            + centrifugalLanger(J: 0.0, mu: reducedMass, r: r)
+    }
+
+    func angleIntegrand(_ theta: Double) -> Double {
+        let r = rMid + rDiff * cos(theta)
+        return rDiff * sin(theta) / sqrt(max(energy - vEffective(r), 1.0e-14))
+    }
+
+    let eps = 1.0e-5
     let steps = 2000
-    var density = [Double](repeating: 0.0, count: steps + 1)
+    let dTheta = (Double.pi - 2.0 * eps) / Double(steps)
     var integral = 0.0
+    var previous = angleIntegrand(eps)
 
-    for i in 0...steps {
-        let r = lo + Double(i) / Double(steps) * (hi - lo)
-        let kinetic =
-            quantized.energy
-            - morsePotentialHartree(rBohr: r, parameters: morseParameters)
-            - centrifugalLanger(J: 0.0, mu: reducedMass, r: r)
-        density[i] = kinetic > 0.0 ? 1.0 / sqrt(kinetic) : 0.0
-
-        if i > 0 {
-            integral += 0.5 * (density[i - 1] + density[i]) * ((hi - lo) / Double(steps))
-        }
+    for i in 1...steps {
+        let g = angleIntegrand(eps + Double(i) * dTheta)
+        integral += 0.5 * (previous + g) * dTheta
+        previous = g
     }
 
     var bins: [Bin] = []
@@ -167,7 +179,7 @@ private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
     for b in 0..<binCount {
         let rLo = lo + Double(b) * binWidth
         let rHi = rLo + binWidth
-        let rMid = 0.5 * (rLo + rHi)
+        let binMid = 0.5 * (rLo + rHi)
 
         bins.append(
             Bin(
@@ -178,16 +190,24 @@ private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
             )
         )
 
-        let kinetic =
-            quantized.energy
-            - morsePotentialHartree(rBohr: rMid, parameters: morseParameters)
-            - centrifugalLanger(J: 0.0, mu: reducedMass, r: rMid)
-        let predicted =
-            kinetic > 0.0
-            ? Double(sampleCount) * binWidth / sqrt(kinetic) / integral
-            : 0.0
+        // Integrate g(theta) over the bin's angle interval so the predicted
+        // count matches the turning-point histogram peaks too. theta decreases
+        // as r increases, so [rLo, rHi] maps to [thetaLo, thetaHi].
+        let thetaLo = acos(min(1.0, max(-1.0, (rHi - rMid) / rDiff)))
+        let thetaHi = acos(min(1.0, max(-1.0, (rLo - rMid) / rDiff)))
+        let subSteps = 40
+        let dBin = (thetaHi - thetaLo) / Double(subSteps)
+        var binIntegral = 0.0
+        var previousBin = angleIntegrand(thetaLo)
 
-        theory.append(TheoryPoint(id: b, r: rMid * AtomicUnits.bohrToAngstrom, count: predicted))
+        for i in 1...subSteps {
+            let g = angleIntegrand(thetaLo + Double(i) * dBin)
+            binIntegral += 0.5 * (previousBin + g) * dBin
+            previousBin = g
+        }
+
+        let predicted = Double(sampleCount) * binIntegral / integral
+        theory.append(TheoryPoint(id: b, r: binMid * AtomicUnits.bohrToAngstrom, count: predicted))
     }
 
     return (bins, theory)
@@ -333,6 +353,9 @@ let validationName = CommandLine.arguments.count > 1
     ? CommandLine.arguments[1] : "qct_validation.png"
 let comparisonName = CommandLine.arguments.count > 2
     ? CommandLine.arguments[2] : "dvr_wkb_comparison.png"
+let bmaxName = CommandLine.arguments.count > 3
+    ? CommandLine.arguments[3] : "bmax_convergence.png"
 
 renderFigure(figure, to: validationName)
 renderFigure(makeComparisonFigure(), to: comparisonName)
+renderFigure(try makeBMaxFigure(), to: bmaxName)
