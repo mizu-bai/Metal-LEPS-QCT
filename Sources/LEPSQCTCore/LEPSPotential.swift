@@ -25,7 +25,7 @@ public struct LEPSPotentialCalculator {
     public let atomCount: Int
     public var parameters: LEPSParameters
 
-    public init(parameters: LEPSParameters, device: MTLDevice? = nil) {
+    public init(parameters: LEPSParameters, device: MTLDevice? = nil) throws {
         // constant
         self.atomCount = 3
 
@@ -34,65 +34,103 @@ public struct LEPSPotentialCalculator {
 
         // create device
         guard let _device = device ?? MTLCreateSystemDefaultDevice() else {
-            fatalError()
+            throw LEPSQCTError.metalDeviceUnavailable
         }
 
         self.device = _device
 
         // make command queue
         guard let _commandQueue = _device.makeCommandQueue() else {
-            fatalError()
+            throw LEPSQCTError.commandQueueCreationFailed
         }
 
         self.commandQueue = _commandQueue
 
         // load metal library
         guard let library = try? MetalLibraryLoader.load(_device) else {
-            fatalError()
+            throw LEPSQCTError.metalLibraryNotFound
         }
 
         // find kernel functions
         guard
             let energyFunction = library.makeFunction(
                 name: "leps_energy_kernel"
-            ),
+            )
+        else {
+            throw LEPSQCTError.metalFunctionNotFound("leps_energy_kernel")
+        }
+
+        guard
             let energyAndForcesFunction = library.makeFunction(
                 name: "leps_energy_and_forces_kernel"
             )
         else {
-            fatalError()
+            throw LEPSQCTError.metalFunctionNotFound(
+                "leps_energy_and_forces_kernel"
+            )
         }
 
-        self.energyPipeline = try! _device.makeComputePipelineState(
-            function: energyFunction
-        )
+        do {
+            self.energyPipeline = try _device.makeComputePipelineState(
+                function: energyFunction
+            )
+        } catch {
+            throw LEPSQCTError.pipelineCreationFailed("\(error)")
+        }
 
-        self.energyAndForcesPipeline = try! _device.makeComputePipelineState(
-            function: energyAndForcesFunction
-        )
+        do {
+            self.energyAndForcesPipeline = try _device.makeComputePipelineState(
+                function: energyAndForcesFunction
+            )
+        } catch {
+            throw LEPSQCTError.pipelineCreationFailed("\(error)")
+        }
     }
 
-    public func calculateEnergy(_ positions: [simd_float3]) -> [Float] {
-        let configurationCount = UInt32(positions.count / atomCount)
+    public func calculateEnergy(_ positions: [simd_float3]) throws -> [Float] {
+        if positions.isEmpty {
+            return [Float]()
+        }
 
-        guard configurationCount > 0 else { return [Float]() }
+        guard positions.count % atomCount == 0 else {
+            throw LEPSQCTError.invalidConfigurationCount(
+                positionsCount: positions.count,
+                atomCount: atomCount
+            )
+        }
+
+        let configurationCount = UInt32(positions.count / atomCount)
 
         var energies = [Float](repeating: 0, count: Int(configurationCount))
 
-        let positionBuffer = device.makeBuffer(
-            bytes: positions,
-            length: MemoryLayout<simd_float3>.stride * positions.count,
-            options: .storageModeShared
-        )!
+        guard
+            let positionBuffer = device.makeBuffer(
+                bytes: positions,
+                length: MemoryLayout<simd_float3>.stride * positions.count,
+                options: .storageModeShared
+            )
+        else {
+            throw LEPSQCTError.bufferAllocationFailed("positions")
+        }
 
-        let energyBuffer = device.makeBuffer(
-            bytes: &energies,
-            length: MemoryLayout<Float>.stride * energies.count,
-            options: .storageModeShared
-        )!
+        guard
+            let energyBuffer = device.makeBuffer(
+                bytes: &energies,
+                length: MemoryLayout<Float>.stride * energies.count,
+                options: .storageModeShared
+            )
+        else {
+            throw LEPSQCTError.bufferAllocationFailed("energies")
+        }
 
-        let commandBuffer = commandQueue.makeCommandBuffer()!
-        let commandEncoder = commandBuffer.makeComputeCommandEncoder()!
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+            throw LEPSQCTError.commandBufferCreationFailed
+        }
+
+        guard let commandEncoder = commandBuffer.makeComputeCommandEncoder()
+        else {
+            throw LEPSQCTError.commandEncoderCreationFailed
+        }
 
         commandEncoder.setComputePipelineState(energyPipeline)
 
@@ -153,14 +191,21 @@ public struct LEPSPotentialCalculator {
         return energies
     }
 
-    public func calculateEnergyAndForces(_ positions: [simd_float3]) -> (
+    public func calculateEnergyAndForces(_ positions: [simd_float3]) throws -> (
         energies: [Float], forces: [simd_float3]
     ) {
-        let configurationCount = UInt32(positions.count / atomCount)
-
-        guard configurationCount > 0 else {
+        if positions.isEmpty {
             return ([Float](), [simd_float3]())
         }
+
+        guard positions.count % atomCount == 0 else {
+            throw LEPSQCTError.invalidConfigurationCount(
+                positionsCount: positions.count,
+                atomCount: atomCount
+            )
+        }
+
+        let configurationCount = UInt32(positions.count / atomCount)
 
         var energies = [Float](repeating: 0, count: Int(configurationCount))
         var forces = [simd_float3](
@@ -168,26 +213,44 @@ public struct LEPSPotentialCalculator {
             count: Int(configurationCount * 3)
         )
 
-        let positionBuffer = device.makeBuffer(
-            bytes: positions,
-            length: MemoryLayout<simd_float3>.stride * positions.count,
-            options: .storageModeShared
-        )!
+        guard
+            let positionBuffer = device.makeBuffer(
+                bytes: positions,
+                length: MemoryLayout<simd_float3>.stride * positions.count,
+                options: .storageModeShared
+            )
+        else {
+            throw LEPSQCTError.bufferAllocationFailed("positions")
+        }
 
-        let energyBuffer = device.makeBuffer(
-            bytes: &energies,
-            length: MemoryLayout<Float>.stride * energies.count,
-            options: .storageModeShared
-        )!
+        guard
+            let energyBuffer = device.makeBuffer(
+                bytes: &energies,
+                length: MemoryLayout<Float>.stride * energies.count,
+                options: .storageModeShared
+            )
+        else {
+            throw LEPSQCTError.bufferAllocationFailed("energies")
+        }
 
-        let forceBuffer = device.makeBuffer(
-            bytes: &forces,
-            length: MemoryLayout<simd_float3>.stride * forces.count,
-            options: .storageModeShared
-        )!
+        guard
+            let forceBuffer = device.makeBuffer(
+                bytes: &forces,
+                length: MemoryLayout<simd_float3>.stride * forces.count,
+                options: .storageModeShared
+            )
+        else {
+            throw LEPSQCTError.bufferAllocationFailed("forces")
+        }
 
-        let commandBuffer = commandQueue.makeCommandBuffer()!
-        let commandEncoder = commandBuffer.makeComputeCommandEncoder()!
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else {
+            throw LEPSQCTError.commandBufferCreationFailed
+        }
+
+        guard let commandEncoder = commandBuffer.makeComputeCommandEncoder()
+        else {
+            throw LEPSQCTError.commandEncoderCreationFailed
+        }
 
         commandEncoder.setComputePipelineState(energyAndForcesPipeline)
 

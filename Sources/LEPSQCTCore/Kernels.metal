@@ -14,7 +14,12 @@ kernel void velocity_verlet_leps_kernel(device float3* globalPositions [[buffer(
                                         constant float* masses [[buffer(3)]],
                                         constant float& timeStep [[buffer(4)]],
                                         constant uint& totalSteps [[buffer(5)]],
+                                        constant uint& trajectoryCount [[buffer(6)]],
                                         uint index [[thread_position_in_grid]]) {
+    if (index >= trajectoryCount) {
+        return;
+    }
+
     performVelocityVerletIntegration<LEPSPotential>(globalPositions, globalMomenta, parameters,
                                                     masses, timeStep, totalSteps, index);
 }

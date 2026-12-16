@@ -26,10 +26,6 @@ enum MetalLibraryLoader {
             }
         }
 
-        throw MetalLibraryError.missing
+        throw LEPSQCTError.metalLibraryNotFound
     }
-}
-
-enum MetalLibraryError: Error {
-    case missing
 }

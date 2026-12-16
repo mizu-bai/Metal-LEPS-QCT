@@ -170,7 +170,41 @@ public func wkbSolve(
     potentialFn: (Double) -> Double,
     rBounds: (Double, Double),
     numNodes: Int = 50
-) -> (DiatomicState, WKBState) {
+) throws -> (DiatomicState, WKBState) {
+    guard diatomicState.v >= 0 else {
+        throw LEPSQCTError.invalidParameter("v must be non-negative")
+    }
+
+    guard diatomicState.J.isFinite, diatomicState.J >= 0.0 else {
+        throw LEPSQCTError.invalidParameter(
+            "J must be finite and non-negative"
+        )
+    }
+
+    guard
+        diatomicState.reducedMass.isFinite,
+        diatomicState.reducedMass > 0.0
+    else {
+        throw LEPSQCTError.invalidParameter(
+            "reducedMass must be finite and greater than zero"
+        )
+    }
+
+    guard
+        rBounds.0.isFinite,
+        rBounds.1.isFinite,
+        rBounds.0 > 0.0,
+        rBounds.0 < rBounds.1
+    else {
+        throw LEPSQCTError.invalidParameter(
+            "rBounds must be finite with 0 < lower < upper"
+        )
+    }
+
+    guard numNodes >= 2 else {
+        throw LEPSQCTError.invalidParameter("numNodes must be at least 2")
+    }
+
     let reducedMass = diatomicState.reducedMass
 
     func vEffective(_ r: Double) -> Double {
@@ -271,16 +305,16 @@ public func wkbSolve(
     )
 
     guard let eOpt = eOpt else {
-        fatalError(
-            "wkbSolve: failed to find roots for v=\(diatomicState.v), "
-                + "J=\(diatomicState.J). Search bounds were "
-                + "E_min = \(eMin) Hartree, E_max = \(eMax) Hartree. "
-                + "Check that rBounds brackets the turning points."
+        throw LEPSQCTError.wkbRootNotFound(
+            v: diatomicState.v,
+            J: diatomicState.J,
+            eMin: eMin,
+            eMax: eMax
         )
     }
 
     guard let optimalTurningPoints = findTurningPoints(eOpt) else {
-        fatalError("wkbSolve: turning points not bracketed at the optimal energy")
+        throw LEPSQCTError.wkbTurningPointsNotBracketed(energy: eOpt)
     }
 
     let updatedDiatomicState = DiatomicState(

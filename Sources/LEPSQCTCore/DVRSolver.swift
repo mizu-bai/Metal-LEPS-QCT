@@ -22,11 +22,66 @@ public struct DVRState {
 }
 
 public func dvrSolve(diatomicState: DiatomicState, rGrid: [Double], vGrid: [Double])
-    -> (DiatomicState, DVRState)
+    throws -> (DiatomicState, DVRState)
 {
     // 1. grid
+    guard rGrid.count >= 2 else {
+        throw LEPSQCTError.invalidParameter(
+            "rGrid must contain at least two points"
+        )
+    }
+
+    guard vGrid.count == rGrid.count else {
+        throw LEPSQCTError.invalidParameter(
+            "vGrid count \(vGrid.count) does not match rGrid count \(rGrid.count)"
+        )
+    }
+
+    guard
+        diatomicState.reducedMass.isFinite,
+        diatomicState.reducedMass > 0.0
+    else {
+        throw LEPSQCTError.invalidParameter(
+            "reducedMass must be finite and greater than zero"
+        )
+    }
+
+    guard diatomicState.J.isFinite, diatomicState.J >= 0.0 else {
+        throw LEPSQCTError.invalidParameter(
+            "J must be finite and non-negative"
+        )
+    }
+
+    guard diatomicState.v >= 0, diatomicState.v < rGrid.count else {
+        throw LEPSQCTError.invalidParameter(
+            "v must lie in 0..<\(rGrid.count)"
+        )
+    }
+
     let gridCount = rGrid.count
     let dr: Double = rGrid[1] - rGrid[0]
+
+    guard dr.isFinite, dr > 0.0 else {
+        throw LEPSQCTError.invalidParameter(
+            "rGrid spacing must be finite and positive"
+        )
+    }
+
+    for i in 1..<gridCount {
+        guard abs((rGrid[i] - rGrid[i - 1]) - dr) <= 1.0e-6 * dr else {
+            throw LEPSQCTError.invalidParameter(
+                "rGrid must be uniformly spaced"
+            )
+        }
+    }
+
+    if diatomicState.J > 0.0 {
+        guard rGrid.allSatisfy({ $0.isFinite && $0 > 0.0 }) else {
+            throw LEPSQCTError.invalidParameter(
+                "rGrid values must be finite and positive when J > 0"
+            )
+        }
+    }
 
     // 2. Hamiltonian matrix
     var hMatrix = [Double](repeating: 0.0, count: gridCount * gridCount)
@@ -60,8 +115,8 @@ public func dvrSolve(diatomicState: DiatomicState, rGrid: [Double], vGrid: [Doub
         }
     }
 
-    var jobz = Int8(Character("V").asciiValue!)
-    var uplo = Int8(Character("U").asciiValue!)
+    var jobz = Int8(UInt8(ascii: "V"))
+    var uplo = Int8(UInt8(ascii: "U"))
     var nInt = __CLPK_integer(gridCount)
     var a = hMatrix
     var lda = nInt
@@ -84,8 +139,15 @@ public func dvrSolve(diatomicState: DiatomicState, rGrid: [Double], vGrid: [Doub
     )
 
     let lwork = Int(lworkQuery)
+
+    guard info == 0, lwork > 0 else {
+        throw LEPSQCTError.dvrDiagonalizationFailed(info: Int32(info))
+    }
+
     var work = [Double](repeating: 0.0, count: lwork)
     var lworkInt = __CLPK_integer(lwork)
+
+    info = 0
 
     dsyev_(
         &jobz,
@@ -99,8 +161,8 @@ public func dvrSolve(diatomicState: DiatomicState, rGrid: [Double], vGrid: [Doub
         &info
     )
 
-    if info != 0 {
-        fatalError()
+    guard info == 0 else {
+        throw LEPSQCTError.dvrDiagonalizationFailed(info: Int32(info))
     }
 
     var wavefunctions = [Double](repeating: 0.0, count: gridCount * gridCount)

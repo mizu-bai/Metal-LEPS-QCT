@@ -65,12 +65,12 @@ private func dvrEnergy(
     rMin: Double,
     rMax: Double,
     pointCount: Int
-) -> Double {
+) throws -> Double {
     let dr = (rMax - rMin) / Double(pointCount - 1)
     let rGrid = (0..<pointCount).map { rMin + Double($0) * dr }
 
     let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
-    let (result, _) = dvrSolve(
+    let (result, _) = try dvrSolve(
         diatomicState: state,
         rGrid: rGrid,
         vGrid: rGrid.map(potential)
@@ -83,8 +83,8 @@ private func dvrEnergy(
 struct DVRSolverTests {
 
     @Test("harmonic oscillator, exact spectrum", arguments: [0, 1, 2, 3])
-    func harmonic(v: Int) {
-        let energy = dvrEnergy(
+    func harmonic(v: Int) throws {
+        let energy = try dvrEnergy(
             v: v,
             potential: harmonicPotential,
             rMin: 0.2,
@@ -96,8 +96,8 @@ struct DVRSolverTests {
     }
 
     @Test("Morse curve, closed-form spectrum", arguments: [0, 1, 7, 15])
-    func morse(v: Int) {
-        let energy = dvrEnergy(
+    func morse(v: Int) throws {
+        let energy = try dvrEnergy(
             v: v,
             potential: morsePotential,
             rMin: 0.25 * AtomicUnits.angstromToBohr,
@@ -120,9 +120,9 @@ struct WKBSolverTests {
     private static let referenceROut = 0.881_048_2  // Angstrom
 
     @Test("Morse v = 0 matches the high-precision reference")
-    func morseReference() {
+    func morseReference() throws {
         let state = DiatomicState(v: 0, J: 0.0, reducedMass: reducedMass, energy: 0.0)
-        let (result, turningPoints) = wkbSolve(
+        let (result, turningPoints) = try wkbSolve(
             diatomicState: state,
             potentialFn: morsePotential,
             rBounds: morseBounds
@@ -147,16 +147,16 @@ struct WKBSolverTests {
     // potential through its grid, so both numbers must agree to numerical
     // precision
     @Test("Morse curve agrees with DVR on the Langer potential", arguments: [0, 1, 7, 15])
-    func morseAgainstDVR(v: Int) {
+    func morseAgainstDVR(v: Int) throws {
         let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
 
-        let (wkb, _) = wkbSolve(
+        let (wkb, _) = try wkbSolve(
             diatomicState: state,
             potentialFn: morsePotential,
             rBounds: morseBounds
         )
 
-        let dvr = dvrEnergy(
+        let dvr = try dvrEnergy(
             v: v,
             potential: { morsePotential($0) + langerCentrifugal($0) },
             rMin: 0.25 * AtomicUnits.angstromToBohr,
@@ -168,16 +168,16 @@ struct WKBSolverTests {
     }
 
     @Test("harmonic oscillator agrees with DVR on the Langer potential", arguments: [0, 1, 2, 3, 4, 5])
-    func harmonicAgainstDVR(v: Int) {
+    func harmonicAgainstDVR(v: Int) throws {
         let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
 
-        let (wkb, _) = wkbSolve(
+        let (wkb, _) = try wkbSolve(
             diatomicState: state,
             potentialFn: harmonicPotential,
             rBounds: (0.3, 10.0)
         )
 
-        let dvr = dvrEnergy(
+        let dvr = try dvrEnergy(
             v: v,
             potential: { harmonicPotential($0) + langerCentrifugal($0) },
             rMin: 0.2,
@@ -196,9 +196,9 @@ struct VibrationalSamplingTests {
 
     private let masses = [1.008, 1.008, 1.008]
 
-    private func makeSampler() -> (InitialStateSampler, DiatomicState, WKBState) {
+    private func makeSampler() throws -> (InitialStateSampler, DiatomicState, WKBState) {
         let sampler = InitialStateSampler()
-        sampler.prepare(
+        try sampler.prepare(
             v: 0,
             J: 0.0,
             diatomicPotential: morsePotential,
@@ -208,7 +208,7 @@ struct VibrationalSamplingTests {
         let bcReducedMass = masses[1] * masses[2] / (masses[1] + masses[2])
             * AtomicUnits.amuToAu
 
-        let (quantized, turningPoints) = wkbSolve(
+        let (quantized, turningPoints) = try wkbSolve(
             diatomicState: DiatomicState(
                 v: 0,
                 J: 0.0,
@@ -223,8 +223,8 @@ struct VibrationalSamplingTests {
     }
 
     @Test("pool points lie on the quantized energy shell")
-    func poolEnergyConservation() {
-        let (sampler, quantized, turningPoints) = makeSampler()
+    func poolEnergyConservation() throws {
+        let (sampler, quantized, turningPoints) = try makeSampler()
 
         #expect(!sampler.pool.isEmpty)
 
@@ -248,8 +248,8 @@ struct VibrationalSamplingTests {
     }
 
     @Test("sampled BC pair sits on the quantized shell, collision energy and COM preserved")
-    func sampledInitialState() {
-        let (sampler, quantized, _) = makeSampler()
+    func sampledInitialState() throws {
+        let (sampler, quantized, _) = try makeSampler()
 
         let totalMass = masses.reduce(0.0, +)
         let muCollision = masses[0] * (masses[1] + masses[2]) / totalMass
@@ -261,7 +261,7 @@ struct VibrationalSamplingTests {
         var maxComPosition: Float = 0.0  // Angstrom
 
         for _ in 0..<200 {
-            let (positions, momenta) = sampler.sample(
+            let (positions, momenta) = try sampler.sample(
                 collisionEnergy: 60.0,
                 impactParameter: 0.0,
                 initialSeparation: 10.0

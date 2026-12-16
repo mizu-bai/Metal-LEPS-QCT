@@ -43,10 +43,10 @@ private func dvrGrid() -> [Double] {
     return (0..<dvrPointCount).map { dvrGridLo + Double($0) * dr }
 }
 
-private func dvrSolveAll() -> DVRState {
+private func dvrSolveAll() throws -> DVRState {
     let rGrid = dvrGrid()
     let state = DiatomicState(v: 0, J: 0.0, reducedMass: comparisonMass, energy: 0.0)
-    let (_, dvrState) = dvrSolve(
+    let (_, dvrState) = try dvrSolve(
         diatomicState: state,
         rGrid: rGrid,
         vGrid: rGrid.map(morseV)
@@ -54,8 +54,8 @@ private func dvrSolveAll() -> DVRState {
     return dvrState
 }
 
-private func wkbLevel(v: Int) -> (DiatomicState, WKBState) {
-    wkbSolve(
+private func wkbLevel(v: Int) throws -> (DiatomicState, WKBState) {
+    try wkbSolve(
         diatomicState: DiatomicState(v: v, J: 0.0, reducedMass: comparisonMass, energy: 0.0),
         potentialFn: morseV,
         rBounds: (0.3 * AtomicUnits.angstromToBohr, 10.0 * AtomicUnits.angstromToBohr)
@@ -89,10 +89,12 @@ private enum ComparisonData {
         ]
 
     // potential curve plus quantum/classical densities for v = 0 and v = 8
+    // static figure data cannot propagate errors; a solver failure here is a
+    // programming error in the validation tool, so trap with try!
     static let density: [DensityPoint] = {
-        let dvr = dvrSolveAll()
-        let level0 = wkbLevel(v: 0)
-        let level8 = wkbLevel(v: 8)
+        let dvr = try! dvrSolveAll()
+        let level0 = try! wkbLevel(v: 0)
+        let level8 = try! wkbLevel(v: 8)
 
         var points: [DensityPoint] = []
 
@@ -186,9 +188,9 @@ private enum ComparisonData {
     static let deviations: [DeviationPoint] = {
         let rGrid = dvrGrid()
 
-        func dvrEnergy(_ potential: (Double) -> Double, v: Int) -> Double {
+        func dvrEnergy(_ potential: (Double) -> Double, v: Int) throws -> Double {
             let state = DiatomicState(v: v, J: 0.0, reducedMass: comparisonMass, energy: 0.0)
-            let (result, _) = dvrSolve(
+            let (result, _) = try dvrSolve(
                 diatomicState: state,
                 rGrid: rGrid,
                 vGrid: rGrid.map(potential)
@@ -200,12 +202,12 @@ private enum ComparisonData {
 
         for v in 0...15 {
             let closed = closedFormEnergy(v)
-            let wkb = wkbLevel(v: v).0.energy
-            let dvrLanger = dvrEnergy(
+            let wkb = try! wkbLevel(v: v).0.energy
+            let dvrLanger = try! dvrEnergy(
                 { morseV($0) + centrifugalLanger(J: 0.0, mu: comparisonMass, r: $0) },
                 v: v
             )
-            let dvrBare = dvrEnergy(morseV, v: v)
+            let dvrBare = try! dvrEnergy(morseV, v: v)
 
             let shift = abs(wkb - closed) * AtomicUnits.HartreeToKJPerMol * cmPerKJ
             let wkbError = abs(wkb - dvrLanger) * AtomicUnits.HartreeToKJPerMol * cmPerKJ

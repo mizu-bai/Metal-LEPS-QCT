@@ -86,9 +86,9 @@ private var potentialCurve: [CurvePoint] {
     return points
 }
 
-private func quantizedLevel(v: Int) -> LevelSegment {
+private func quantizedLevel(v: Int) throws -> LevelSegment {
     let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
-    let (result, turningPoints) = wkbSolve(
+    let (result, turningPoints) = try wkbSolve(
         diatomicState: state,
         potentialFn: morsePotential,
         rBounds: bounds
@@ -115,9 +115,9 @@ private func theoryLevel(v: Int) -> LevelSegment {
 
 // bond-length histogram of the vibrational pool with the microcanonical
 // theory curve P(r) ~ 1 / sqrt(E - V_eff(r)), normalized to the pool size
-private func bondLengthDistribution(v: Int) -> ([Bin], [TheoryPoint]) {
+private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
     let sampler = InitialStateSampler()
-    sampler.prepare(
+    try sampler.prepare(
         v: v,
         J: 0.0,
         diatomicPotential: morsePotential,
@@ -125,7 +125,7 @@ private func bondLengthDistribution(v: Int) -> ([Bin], [TheoryPoint]) {
     )
 
     let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
-    let (quantized, turningPoints) = wkbSolve(
+    let (quantized, turningPoints) = try wkbSolve(
         diatomicState: state,
         potentialFn: morsePotential,
         rBounds: bounds
@@ -191,6 +191,9 @@ private func bondLengthDistribution(v: Int) -> ([Bin], [TheoryPoint]) {
     return (bins, theory)
 }
 
+// quantized levels are computed up front so the chart builders stay non-throwing
+let qctLevels = try (0...8).map { try quantizedLevel(v: $0) }
+
 struct PotentialChart: View {
     var body: some View {
         Chart {
@@ -228,8 +231,8 @@ struct PotentialChart: View {
 
     @ChartContentBuilder
     private var levelMarks: some ChartContent {
-        ForEach(0...8, id: \.self) { v in
-            levelMark(quantizedLevel(v: v), colorKey: "QCT (WKB + Langer)", width: 6.0)
+        ForEach(qctLevels) { level in
+            levelMark(level, colorKey: "QCT (WKB + Langer)", width: 6.0)
         }
 
         ForEach(0...8, id: \.self) { v in
@@ -301,8 +304,8 @@ struct HistogramChart: View {
     }
 }
 
-let histogram0 = bondLengthDistribution(v: 0)
-let histogram8 = bondLengthDistribution(v: 8)
+let histogram0 = try bondLengthDistribution(v: 0)
+let histogram8 = try bondLengthDistribution(v: 8)
 
 // shared x domain so the two histograms are directly comparable
 let histogramDomain =

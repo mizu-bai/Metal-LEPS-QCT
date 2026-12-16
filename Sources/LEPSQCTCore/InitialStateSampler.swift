@@ -13,9 +13,29 @@ public class InitialStateSampler {
         J: Double,
         diatomicPotential: (Double) -> Double,
         masses: [Double]
-    ) {
-        self.J = J
-        self.masses = masses
+    ) throws {
+        guard masses.count == 3 else {
+            throw LEPSQCTError.invalidAtomCount(
+                expected: 3,
+                actual: masses.count
+            )
+        }
+
+        guard masses.allSatisfy({ $0.isFinite && $0 > 0.0 }) else {
+            throw LEPSQCTError.invalidParameter(
+                "every mass must be finite and greater than zero"
+            )
+        }
+
+        guard v >= 0 else {
+            throw LEPSQCTError.invalidParameter("v must be non-negative")
+        }
+
+        guard J.isFinite, J >= 0.0 else {
+            throw LEPSQCTError.invalidParameter(
+                "J must be finite and non-negative"
+            )
+        }
 
         let massB = masses[1]
         let massC = masses[2]
@@ -36,32 +56,59 @@ public class InitialStateSampler {
             energy: 0.0
         )
 
-        let (finalDiatomicState, wkbState) = wkbSolve(
+        let (finalDiatomicState, wkbState) = try wkbSolve(
             diatomicState: initialDiatomicState,
             potentialFn: diatomicPotential,
             rBounds: (rLowerBohr, rUpperBohr)
         )
 
-        self.pool = generateVibrationalPool(
+        let pool = generateVibrationalPool(
             state: finalDiatomicState,
             wkbState: wkbState,
             potentialFn: diatomicPotential
         )
+
+        // publish state only after validation and the WKB solve succeeded
+        self.J = J
+        self.masses = masses
+        self.pool = pool
     }
 
     public func sample(
         collisionEnergy: Double,
         impactParameter: Double,
         initialSeparation: Double
-    ) -> (positions: [simd_float3], momenta: [simd_float3]) {
+    ) throws -> (positions: [simd_float3], momenta: [simd_float3]) {
+        guard !pool.isEmpty, masses.count == 3,
+            let sample = pool.randomElement()
+        else {
+            throw LEPSQCTError.notPrepared("InitialStateSampler")
+        }
+
+        guard collisionEnergy.isFinite, collisionEnergy >= 0.0 else {
+            throw LEPSQCTError.invalidParameter(
+                "collisionEnergy must be finite and non-negative"
+            )
+        }
+
+        guard impactParameter.isFinite, impactParameter >= 0.0 else {
+            throw LEPSQCTError.invalidParameter(
+                "impactParameter must be finite and non-negative"
+            )
+        }
+
+        guard initialSeparation.isFinite, initialSeparation > 0.0 else {
+            throw LEPSQCTError.invalidParameter(
+                "initialSeparation must be finite and greater than zero"
+            )
+        }
+
         // assuming A + BC -> ...
         let massA = masses[0]
         let massB = masses[1]
         let massC = masses[2]
 
         let totalMass = massA + massB + massC
-
-        let sample = pool.randomElement()!
 
         let r0 = sample.r * AtomicUnits.bohrToAngstrom
         let p0 =

@@ -8,6 +8,12 @@ let package = Package(
     platforms: [
         .macOS(.v13)  // Swift Charts
     ],
+    products: [
+        .library(
+            name: "LEPSQCTCore",
+            targets: ["LEPSQCTCore"]
+        )
+    ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
         .plugin(

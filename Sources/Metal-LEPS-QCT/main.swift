@@ -13,7 +13,7 @@ var parameters = LEPSParameters(
 )
 
 // LEPS calculator
-let calculator = LEPSPotentialCalculator(parameters: parameters)
+let calculator = try LEPSPotentialCalculator(parameters: parameters)
 
 // H2 potential from LEPS
 let H2PotentialHartree: (Double) -> Double = { rBohr in
@@ -25,7 +25,7 @@ let H2PotentialHartree: (Double) -> Double = { rBohr in
         simd_float3(rAngstrom, 0.0, 0.0),
     ]
 
-    let energies = calculator.calculateEnergy(positions)
+    let energies = try! calculator.calculateEnergy(positions)
 
     return Double(energies[0]) * AtomicUnits.kJPerMolToHartree
 }
@@ -74,13 +74,13 @@ do {
         vGrid[i] = H2PotentialHartree(rGrid[i])
     }
 
-    let (dvrDiatomic, _) = dvrSolve(
+    let (dvrDiatomic, _) = try dvrSolve(
         diatomicState: initialDiatomicState,
         rGrid: rGrid,
         vGrid: vGrid
     )
 
-    let (wkbDiatomic, wkbTurningPoints) = wkbSolve(
+    let (wkbDiatomic, wkbTurningPoints) = try wkbSolve(
         diatomicState: initialDiatomicState,
         potentialFn: H2PotentialHartree,
         rBounds: (
@@ -119,7 +119,7 @@ do {
 
 nonisolated(unsafe) let sampler = InitialStateSampler()
 
-sampler.prepare(
+try sampler.prepare(
     v: vibrationalLevel,
     J: rotationalLevel,
     diatomicPotential: H2PotentialHartree,
@@ -139,7 +139,7 @@ DispatchQueue.concurrentPerform(
     iterations: trajectoryCount,
     execute: { t in
         autoreleasepool {
-            let (initialPositions, initialMomenta) = sampler.sample(
+            let (initialPositions, initialMomenta) = try! sampler.sample(
                 collisionEnergy: collisionEnergy,
                 impactParameter: impactParameter,
                 initialSeparation: initialSeparation
@@ -159,7 +159,7 @@ DispatchQueue.concurrentPerform(
 )
 
 // propagation
-let integrator = VelocityVerletIntegrator(
+let integrator = try VelocityVerletIntegrator(
     kernelName: "velocity_verlet_leps_kernel"
 )
 
@@ -168,7 +168,7 @@ let totalSteps: UInt32 = 10_000
 
 // prepare GPU buffers once
 let massesFloat = massesAmu.map { Float($0) }
-integrator.prepare(
+try integrator.prepare(
     positions: positionsBatch,
     momenta: momentaBatch,
     masses: massesFloat
@@ -176,13 +176,13 @@ integrator.prepare(
 
 // single dispatch so Kahan compensation spans the whole trajectory; the
 // kernel breaks out early once a trajectory is sealed
-integrator.dispatch(
+try integrator.dispatch(
     parameters: parameters,
     timeStep: timeStep,
     totalSteps: totalSteps
 )
 
-(positionsBatch, momentaBatch) = integrator.finalize()
+(positionsBatch, momentaBatch) = try integrator.finalize()
 
 // analyze
 var nonReactiveCount = 0  // A + BC -> A + BC
