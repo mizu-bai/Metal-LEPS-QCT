@@ -35,7 +35,7 @@ public enum LEPSQCTError: Error, LocalizedError, Equatable, Sendable {
         case .commandQueueCreationFailed:
             return "Failed to create a Metal command queue."
         case .metalLibraryNotFound:
-            return "No compiled Metal library (default.metallib) could be loaded."
+            return "No compiled Metal library could be loaded from the module bundle."
         case .metalFunctionNotFound(let name):
             return "Metal function '\(name)' was not found in the library."
         case .pipelineCreationFailed(let details):

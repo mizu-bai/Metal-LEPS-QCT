@@ -12,22 +12,16 @@ import SwiftUI
 private let kcalPerHartree = AtomicUnits.HartreeToKJPerMol / 4.184
 private let cmPerKJ = 83.593
 
-private let morseDeHa = 457.7 * AtomicUnits.kJPerMolToHartree
-private let morseAlphaBohr = 1.942 * AtomicUnits.bohrToAngstrom
-private let morseReBohr = 0.741 * AtomicUnits.angstromToBohr
+// H2 Morse parameters of the LEPS surface, shared with main.swift
+let morseParameters = LEPSParameters(
+    De: 457.7,  // kJ/mol
+    alpha: 1.942,  // Angstrom^-1
+    r_e: 0.741,  // Angstrom
+    delta: (1.0 - 0.106) / (1.0 + 0.106)  // Sato parameter S = 0.106
+)
+
+private let morseDeHa = Double(morseParameters.De) * AtomicUnits.kJPerMolToHartree
 private let comparisonMass = 0.504 * AtomicUnits.amuToAu
-
-private func morseV(_ rBohr: Double) -> Double {
-    let e = exp(-morseAlphaBohr * (rBohr - morseReBohr))
-    return morseDeHa * (e * e - 2.0 * e)
-}
-
-// bare Morse bound spectrum
-private func closedFormEnergy(_ v: Int) -> Double {
-    let lambda = sqrt(2.0 * comparisonMass * morseDeHa) / morseAlphaBohr
-    return -(morseAlphaBohr * morseAlphaBohr / (2.0 * comparisonMass))
-        * pow(lambda - Double(v) - 0.5, 2.0)
-}
 
 // energy above the well minimum, kcal/mol
 private func wellKcal(_ energyHartree: Double) -> Double {
@@ -38,18 +32,17 @@ private let dvrGridLo = 0.25 * AtomicUnits.angstromToBohr
 private let dvrGridHi = 6.0 * AtomicUnits.angstromToBohr
 private let dvrPointCount = 800
 
-private func dvrGrid() -> [Double] {
-    let dr = (dvrGridHi - dvrGridLo) / Double(dvrPointCount - 1)
-    return (0..<dvrPointCount).map { dvrGridLo + Double($0) * dr }
+private func dvrGrid() throws -> [Double] {
+    try makeDVRGrid(rMin: dvrGridLo, rMax: dvrGridHi, interiorCount: dvrPointCount)
 }
 
 private func dvrSolveAll() throws -> DVRState {
-    let rGrid = dvrGrid()
+    let rGrid = try dvrGrid()
     let state = DiatomicState(v: 0, J: 0.0, reducedMass: comparisonMass, energy: 0.0)
     let (_, dvrState) = try dvrSolve(
         diatomicState: state,
         rGrid: rGrid,
-        vGrid: rGrid.map(morseV)
+        vGrid: rGrid.map { morsePotentialHartree(rBohr: $0, parameters: morseParameters) }
     )
     return dvrState
 }
@@ -57,7 +50,7 @@ private func dvrSolveAll() throws -> DVRState {
 private func wkbLevel(v: Int) throws -> (DiatomicState, WKBState) {
     try wkbSolve(
         diatomicState: DiatomicState(v: v, J: 0.0, reducedMass: comparisonMass, energy: 0.0),
-        potentialFn: morseV,
+        potentialFn: { morsePotentialHartree(rBohr: $0, parameters: morseParameters) },
         rBounds: (0.3 * AtomicUnits.angstromToBohr, 10.0 * AtomicUnits.angstromToBohr)
     )
 }
@@ -101,7 +94,12 @@ private enum ComparisonData {
         // potential curve
         for i in 0...460 {
             let rAngstrom = 0.30 + 2.3 * Double(i) / 460.0
-            let vWell = wellKcal(morseV(rAngstrom * AtomicUnits.angstromToBohr))
+            let vWell = wellKcal(
+                morsePotentialHartree(
+                    rBohr: rAngstrom * AtomicUnits.angstromToBohr,
+                    parameters: morseParameters
+                )
+            )
             points.append(DensityPoint(id: points.count, r: rAngstrom, y: vWell, series: "V(r)"))
         }
 
@@ -154,7 +152,8 @@ private enum ComparisonData {
             for i in 0...steps {
                 let r = rIn + Double(i) / Double(steps) * (rOut - rIn)
                 let kinetic =
-                    energy - morseV(r)
+                    energy
+                    - morsePotentialHartree(rBohr: r, parameters: morseParameters)
                     - centrifugalLanger(J: 0.0, mu: comparisonMass, r: r)
                 density[i] = kinetic > 0.0 ? 1.0 / sqrt(kinetic) : 0.0
 
@@ -186,32 +185,40 @@ private enum ComparisonData {
 
     // three deviations versus v on a log scale, cm^-1
     static let deviations: [DeviationPoint] = {
-        let rGrid = dvrGrid()
+        let rGrid = try! dvrGrid()
+        let state = DiatomicState(v: 0, J: 0.0, reducedMass: comparisonMass, energy: 0.0)
 
-        func dvrEnergy(_ potential: (Double) -> Double, v: Int) throws -> Double {
-            let state = DiatomicState(v: v, J: 0.0, reducedMass: comparisonMass, energy: 0.0)
-            let (result, _) = try dvrSolve(
-                diatomicState: state,
-                rGrid: rGrid,
-                vGrid: rGrid.map(potential)
-            )
-            return result.energy
-        }
+        // one diagonalization per potential; energies[v] then serves every
+        // level instead of re-solving the full grid for each v
+        let (_, dvrBare) = try! dvrSolve(
+            diatomicState: state,
+            rGrid: rGrid,
+            vGrid: rGrid.map { morsePotentialHartree(rBohr: $0, parameters: morseParameters) }
+        )
+        let (_, dvrLanger) = try! dvrSolve(
+            diatomicState: state,
+            rGrid: rGrid,
+            vGrid: rGrid.map {
+                morsePotentialHartree(rBohr: $0, parameters: morseParameters)
+                    + centrifugalLanger(J: 0.0, mu: comparisonMass, r: $0)
+            }
+        )
 
         var points: [DeviationPoint] = []
 
         for v in 0...15 {
-            let closed = closedFormEnergy(v)
-            let wkb = try! wkbLevel(v: v).0.energy
-            let dvrLanger = try! dvrEnergy(
-                { morseV($0) + centrifugalLanger(J: 0.0, mu: comparisonMass, r: $0) },
-                v: v
+            let closed = morseEigenenergyHartree(
+                v: v,
+                reducedMassAu: comparisonMass,
+                parameters: morseParameters
             )
-            let dvrBare = try! dvrEnergy(morseV, v: v)
+            let wkb = try! wkbLevel(v: v).0.energy
 
             let shift = abs(wkb - closed) * AtomicUnits.HartreeToKJPerMol * cmPerKJ
-            let wkbError = abs(wkb - dvrLanger) * AtomicUnits.HartreeToKJPerMol * cmPerKJ
-            let dvrError = abs(dvrBare - closed) * AtomicUnits.HartreeToKJPerMol * cmPerKJ
+            let wkbError = abs(wkb - dvrLanger.energies[v])
+                * AtomicUnits.HartreeToKJPerMol * cmPerKJ
+            let dvrError = abs(dvrBare.energies[v] - closed)
+                * AtomicUnits.HartreeToKJPerMol * cmPerKJ
 
             points.append(
                 DeviationPoint(
@@ -343,7 +350,8 @@ func makeComparisonFigure() -> some View {
     .background(Color.white)
 }
 
-// renders a SwiftUI view to PNG at 2x scale in the working directory
+// renders a SwiftUI view to PNG at 2x scale; relative names resolve against
+// the working directory, absolute paths are used as given
 @MainActor
 func renderFigure(_ view: some View, to name: String) {
     let renderer = ImageRenderer(content: view)
@@ -361,9 +369,7 @@ func renderFigure(_ view: some View, to name: String) {
         fatalError("PNG encoding failed")
     }
 
-    let outputURL = URL(
-        fileURLWithPath: FileManager.default.currentDirectoryPath
-    ).appendingPathComponent(name)
+    let outputURL = URL(fileURLWithPath: name)
 
     do {
         try png.write(to: outputURL)

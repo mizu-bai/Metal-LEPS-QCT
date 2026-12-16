@@ -25,8 +25,8 @@ private let morseBounds = (
     0.3 * AtomicUnits.angstromToBohr, 10.0 * AtomicUnits.angstromToBohr
 )
 
-// read-only value shared by the tests; LEPSParameters is not Sendable
-nonisolated(unsafe) private let lepsParameters = LEPSParameters(
+// read-only H + H2 parameter set shared by the tests
+private let lepsParameters = LEPSParameters(
     De: 457.7,  // kJ/mol
     alpha: 1.942,  // Angstrom^-1
     r_e: 0.741,  // Angstrom

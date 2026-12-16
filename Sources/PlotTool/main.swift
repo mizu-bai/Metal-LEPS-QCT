@@ -8,12 +8,11 @@ import SwiftUI
 //   right - bond-length histograms of sampled internal states for v = 0 and
 //           v = 8, overlaid with the microcanonical theory P(r) ~ 1/|v(r)|
 //
-// Usage: swift run PlotTool [output.png]
+// Usage: swift run PlotTool [validation.png [comparison.png]]
 
-// H2 Morse parameters, atomic units
-private let morseDe = 457.7 * AtomicUnits.kJPerMolToHartree
-private let morseAlpha = 1.942 * AtomicUnits.bohrToAngstrom
-private let morseRe = 0.741 * AtomicUnits.angstromToBohr
+// H2 Morse curve shared with the comparison figure (morseParameters lives
+// in DVRWKBComparison.swift); energies in Hartree, lengths in bohr
+private let morseDe = Double(morseParameters.De) * AtomicUnits.kJPerMolToHartree
 private let reducedMass = 0.504 * AtomicUnits.amuToAu
 private let bounds = (
     0.3 * AtomicUnits.angstromToBohr, 10.0 * AtomicUnits.angstromToBohr
@@ -21,45 +20,9 @@ private let bounds = (
 
 private let kcalPerKJ = 1.0 / 4.184
 
-// small deterministic SplitMix64 generator for reproducible sampling
-private struct SplitMix64: RandomNumberGenerator {
-    private var state: UInt64
-
-    init(seed: UInt64) {
-        state = seed
-    }
-
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
-    }
-}
-
-private func morsePotential(_ rBohr: Double) -> Double {
-    let e = exp(-morseAlpha * (rBohr - morseRe))
-    return morseDe * (e * e - 2.0 * e)
-}
-
 // energy above the well minimum, kcal/mol
 private func wellEnergy(_ energyHartree: Double) -> Double {
     (energyHartree + morseDe) * AtomicUnits.HartreeToKJPerMol * kcalPerKJ
-}
-
-// closed-form Morse bound spectrum and turning points (bare potential)
-private func morseTheoryLevels(v: Int) -> (energy: Double, rIn: Double, rOut: Double) {
-    let lambda = sqrt(2.0 * reducedMass * morseDe) / morseAlpha
-    let energy =
-        -(morseAlpha * morseAlpha / (2.0 * reducedMass))
-        * pow(lambda - Double(v) - 0.5, 2.0)
-    let s = sqrt(1.0 + energy / morseDe)
-    return (
-        energy,
-        morseRe - log(1.0 + s) / morseAlpha,
-        morseRe - log(1.0 - s) / morseAlpha
-    )
 }
 
 struct CurvePoint: Identifiable {
@@ -96,7 +59,12 @@ private var potentialCurve: [CurvePoint] {
 
     for i in 0...370 {
         let rAngstrom = 0.35 + 1.85 * Double(i) / 370.0
-        let energy = wellEnergy(morsePotential(rAngstrom * AtomicUnits.angstromToBohr))
+        let energy = wellEnergy(
+            morsePotentialHartree(
+                rBohr: rAngstrom * AtomicUnits.angstromToBohr,
+                parameters: morseParameters
+            )
+        )
         points.append(CurvePoint(id: i, r: rAngstrom, e: energy))
     }
 
@@ -107,7 +75,7 @@ private func quantizedLevel(v: Int) throws -> LevelSegment {
     let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
     let (result, turningPoints) = try wkbSolve(
         diatomicState: state,
-        potentialFn: morsePotential,
+        potentialFn: { morsePotentialHartree(rBohr: $0, parameters: morseParameters) },
         rBounds: bounds
     )
 
@@ -120,13 +88,22 @@ private func quantizedLevel(v: Int) throws -> LevelSegment {
 }
 
 private func theoryLevel(v: Int) -> LevelSegment {
-    let level = morseTheoryLevels(v: v)
+    let energy = morseEigenenergyHartree(
+        v: v,
+        reducedMassAu: reducedMass,
+        parameters: morseParameters
+    )
+    // v = 0...8 are all bound, so the closed-form turning points always exist
+    let turningPoints = morseTurningPointsBohr(
+        energyHartree: energy,
+        parameters: morseParameters
+    )!
 
     return LevelSegment(
         id: "theory-\(v)",
-        rIn: level.rIn * AtomicUnits.bohrToAngstrom,
-        rOut: level.rOut * AtomicUnits.bohrToAngstrom,
-        e: wellEnergy(level.energy)
+        rIn: turningPoints.rIn * AtomicUnits.bohrToAngstrom,
+        rOut: turningPoints.rOut * AtomicUnits.bohrToAngstrom,
+        e: wellEnergy(energy)
     )
 }
 
@@ -138,14 +115,14 @@ private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
     try sampler.prepare(
         v: v,
         J: 0.0,
-        diatomicPotential: morsePotential,
+        diatomicPotential: { morsePotentialHartree(rBohr: $0, parameters: morseParameters) },
         masses: [1.008, 1.008, 1.008]
     )
 
     let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
     let (quantized, turningPoints) = try wkbSolve(
         diatomicState: state,
-        potentialFn: morsePotential,
+        potentialFn: { morsePotentialHartree(rBohr: $0, parameters: morseParameters) },
         rBounds: bounds
     )
 
@@ -174,7 +151,8 @@ private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
     for i in 0...steps {
         let r = lo + Double(i) / Double(steps) * (hi - lo)
         let kinetic =
-            quantized.energy - morsePotential(r)
+            quantized.energy
+            - morsePotentialHartree(rBohr: r, parameters: morseParameters)
             - centrifugalLanger(J: 0.0, mu: reducedMass, r: r)
         density[i] = kinetic > 0.0 ? 1.0 / sqrt(kinetic) : 0.0
 
@@ -201,7 +179,8 @@ private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
         )
 
         let kinetic =
-            quantized.energy - morsePotential(rMid)
+            quantized.energy
+            - morsePotentialHartree(rBohr: rMid, parameters: morseParameters)
             - centrifugalLanger(J: 0.0, mu: reducedMass, r: rMid)
         let predicted =
             kinetic > 0.0
@@ -350,8 +329,10 @@ let figure = HStack(alignment: .center, spacing: 18.0) {
 .padding(20.0)
 .background(Color.white)
 
-let outputName = CommandLine.arguments.count > 1
+let validationName = CommandLine.arguments.count > 1
     ? CommandLine.arguments[1] : "qct_validation.png"
+let comparisonName = CommandLine.arguments.count > 2
+    ? CommandLine.arguments[2] : "dvr_wkb_comparison.png"
 
-renderFigure(figure, to: outputName)
-renderFigure(makeComparisonFigure(), to: "dvr_wkb_comparison.png")
+renderFigure(figure, to: validationName)
+renderFigure(makeComparisonFigure(), to: comparisonName)

@@ -1,7 +1,7 @@
 import Metal
 import simd
 
-public struct LEPSParameters {
+public struct LEPSParameters: Equatable, Sendable {
     public var De: Float  // kJ/mol
     public var alpha: Float  // Angstrom^-1
     public var r_e: Float  // Angstrom

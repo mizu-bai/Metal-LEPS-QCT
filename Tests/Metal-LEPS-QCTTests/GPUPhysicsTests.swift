@@ -12,9 +12,9 @@ import simd
 
 private let metalAvailable = MTLCreateSystemDefaultDevice() != nil
 
-// H + H2 LEPS surface (Sato parameter S = 0.106); LEPSParameters is not
-// Sendable, and this is a read-only value shared by the tests
-nonisolated(unsafe) private let lepsParameters = LEPSParameters(
+// H + H2 LEPS surface (Sato parameter S = 0.106), a read-only value shared
+// by the tests
+private let lepsParameters = LEPSParameters(
     De: 457.7,  // kJ/mol
     alpha: 1.942,  // Angstrom^-1
     r_e: 0.741,  // Angstrom

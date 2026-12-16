@@ -19,6 +19,55 @@ public func morsePotentialKJPerMol(r: Double, parameters: LEPSParameters) -> Dou
     return Double(parameters.De) * (exp2 - 2.0 * exp1)
 }
 
+// Analytic Morse pair potential in Hartree; r in bohr. The exact Double
+// diatomic limit of the LEPS surface (spectator at infinity), shared by the
+// DVR/WKB cross-validation and the plotting tools.
+public func morsePotentialHartree(rBohr: Double, parameters: LEPSParameters) -> Double {
+    morsePotentialKJPerMol(r: rBohr * AtomicUnits.bohrToAngstrom, parameters: parameters)
+        * AtomicUnits.kJPerMolToHartree
+}
+
+// Exact bare Morse bound spectrum in Hartree:
+//     E_v = -(alpha^2 / 2mu) * (lambda - v - 1/2)^2,
+//     lambda = sqrt(2 mu De) / alpha,
+// with alpha in bohr^-1, De in Hartree and reducedMassAu in electron masses.
+public func morseEigenenergyHartree(
+    v: Int,
+    reducedMassAu: Double,
+    parameters: LEPSParameters
+) -> Double {
+    let alphaBohr = Double(parameters.alpha) * AtomicUnits.bohrToAngstrom
+    let deHartree = Double(parameters.De) * AtomicUnits.kJPerMolToHartree
+    let lambda = sqrt(2.0 * reducedMassAu * deHartree) / alphaBohr
+    return -(alphaBohr * alphaBohr / (2.0 * reducedMassAu))
+        * pow(lambda - Double(v) - 0.5, 2.0)
+}
+
+// Closed-form classical turning points (bohr) of the bare Morse potential at
+// a bound energy -De < E < 0: y = exp(-alpha (r - re)) = 1 +/- sqrt(1 + E/De).
+// Returns nil when energy lies outside the bound range (-De, 0).
+public func morseTurningPointsBohr(
+    energyHartree: Double,
+    parameters: LEPSParameters
+) -> (rIn: Double, rOut: Double)? {
+    let alphaBohr = Double(parameters.alpha) * AtomicUnits.bohrToAngstrom
+    let deHartree = Double(parameters.De) * AtomicUnits.kJPerMolToHartree
+    let reBohr = Double(parameters.r_e) * AtomicUnits.angstromToBohr
+
+    let sSquared = 1.0 + energyHartree / deHartree
+
+    guard sSquared > 0.0, sSquared < 1.0 else {
+        return nil
+    }
+
+    let s = sqrt(sSquared)
+
+    return (
+        reBohr - log(1.0 + s) / alphaBohr,
+        reBohr - log(1.0 - s) / alphaBohr
+    )
+}
+
 // Classify the asymptotic outcome of a 3-atom trajectory. Positions in
 // Angstrom, momenta in amu * Angstrom / fs, masses in amu; all internal
 // energies are evaluated in Double precision (kJ/mol). A channel is only

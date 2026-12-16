@@ -5,7 +5,7 @@ import simd
 // LEPS parameters for H + H2 System
 let S: Float = 0.106  // Sato parameter
 
-var parameters = LEPSParameters(
+let parameters = LEPSParameters(
     De: 457.7,  // kJ/mol
     alpha: 1.942,  // Angstrom^-1
     r_e: 0.741,  // Angstrom
@@ -15,19 +15,11 @@ var parameters = LEPSParameters(
 // LEPS calculator
 let calculator = try LEPSPotentialCalculator(parameters: parameters)
 
-// H2 potential from LEPS
+// H2 potential: the exact Double diatomic limit of the LEPS surface,
+// cross-checked against the GPU in GPUPhysicsTests.diatomicLimit; avoids
+// a synchronous GPU dispatch per potential evaluation
 let H2PotentialHartree: (Double) -> Double = { rBohr in
-    let rAngstrom = Float(rBohr * AtomicUnits.bohrToAngstrom)
-
-    let positions: [simd_float3] = [
-        simd_float3(1000.0, 0.0, 0.0),
-        simd_float3(0.0, 0.0, 0.0),
-        simd_float3(rAngstrom, 0.0, 0.0),
-    ]
-
-    let energies = try! calculator.calculateEnergy(positions)
-
-    return Double(energies[0]) * AtomicUnits.kJPerMolToHartree
+    morsePotentialHartree(rBohr: rBohr, parameters: parameters)
 }
 
 // initial state sampling
@@ -62,17 +54,8 @@ do {
     // DVR on the grid the sampler used before
     let rMinBohr = 0.3 * AtomicUnits.angstromToBohr
     let rMaxBohr = 4.0 * AtomicUnits.angstromToBohr
-    let pointCount = 500
-    let gridCount = pointCount - 1
-    let dr = (rMaxBohr - rMinBohr) / Double(pointCount)
-
-    var rGrid = [Double](repeating: 0.0, count: gridCount)
-    var vGrid = [Double](repeating: 0.0, count: gridCount)
-
-    for i in 0..<gridCount {
-        rGrid[i] = (rMinBohr + dr) + Double(i) * dr
-        vGrid[i] = H2PotentialHartree(rGrid[i])
-    }
+    let rGrid = try makeDVRGrid(rMin: rMinBohr, rMax: rMaxBohr, interiorCount: 499)
+    let vGrid = rGrid.map(H2PotentialHartree)
 
     let (dvrDiatomic, _) = try dvrSolve(
         diatomicState: initialDiatomicState,
@@ -89,13 +72,12 @@ do {
         )
     )
 
-    // exact Morse bound spectrum: E_v = -(alpha^2 / 2mu) * (lambda - v - 1/2)^2
-    let alphaBohr = Double(parameters.alpha) * AtomicUnits.bohrToAngstrom
-    let deHartree = Double(parameters.De) * AtomicUnits.kJPerMolToHartree
-    let lambda = sqrt(2.0 * bcReducedMassAu * deHartree) / alphaBohr
-    let morseEnergy =
-        -(alphaBohr * alphaBohr / (2.0 * bcReducedMassAu))
-        * pow(lambda - Double(vibrationalLevel) - 0.5, 2.0)
+    // exact Morse bound spectrum as the analytic oracle
+    let morseEnergy = morseEigenenergyHartree(
+        v: vibrationalLevel,
+        reducedMassAu: bcReducedMassAu,
+        parameters: parameters
+    )
 
     print(
         "Vibrational quantization (v=\(vibrationalLevel), J=\(rotationalLevel)):"

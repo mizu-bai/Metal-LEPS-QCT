@@ -3,24 +3,6 @@ import Testing
 
 @testable import LEPSQCTCore
 
-// Small deterministic SplitMix64 generator so every sampling test is 100%
-// reproducible; shared with the GPU physics tests in this module.
-struct SeededGenerator: RandomNumberGenerator {
-    private var state: UInt64
-
-    init(seed: UInt64) {
-        state = seed
-    }
-
-    mutating func next() -> UInt64 {
-        state &+= 0x9E37_79B9_7F4A_7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-        return z ^ (z >> 31)
-    }
-}
-
 // Model systems with exactly known quantum spectra, used as oracles for the
 // WKB and DVR solvers and the vibrational sampling. All quantities in atomic
 // units unless noted.
@@ -84,8 +66,16 @@ private func dvrEnergy(
     rMax: Double,
     pointCount: Int
 ) throws -> Double {
+    // legacy endpoint-inclusive grid on [rMin, rMax], expressed in the
+    // interior-point convention: pointCount interior points on the box
+    // expanded by one spacing, so the Dirichlet boundaries stay one spacing
+    // outside rMin and rMax and the historical accuracy margins are preserved
     let dr = (rMax - rMin) / Double(pointCount - 1)
-    let rGrid = (0..<pointCount).map { rMin + Double($0) * dr }
+    let rGrid = try makeDVRGrid(
+        rMin: rMin - dr,
+        rMax: rMax + dr,
+        interiorCount: pointCount
+    )
 
     let state = DiatomicState(v: v, J: 0.0, reducedMass: reducedMass, energy: 0.0)
     let (result, _) = try dvrSolve(
@@ -325,7 +315,7 @@ struct VibrationalSamplingTests {
         #expect(sampler.wkbState?.rIn == turningPoints.rIn)
         #expect(sampler.wkbState?.rOut == turningPoints.rOut)
 
-        var rng = SeededGenerator(seed: 0x1234_5678)
+        var rng = SplitMix64(seed: 0x1234_5678)
         var maxDeviation = 0.0
         var minR = Double.greatestFiniteMagnitude
         var maxR = -Double.greatestFiniteMagnitude
@@ -362,7 +352,7 @@ struct VibrationalSamplingTests {
         var maxMomentum: Float = 0.0  // amu * Angstrom / fs
         var maxComPosition: Float = 0.0  // Angstrom
 
-        var rng = SeededGenerator(seed: 0xABCD_1234)
+        var rng = SplitMix64(seed: 0xABCD_1234)
 
         for _ in 0..<200 {
             let (positions, momenta) = try sampler.sample(
@@ -430,8 +420,8 @@ struct VibrationalSamplingTests {
     func seededDeterminism() throws {
         let (sampler, _, _) = try makeSampler()
 
-        var rngA = SeededGenerator(seed: 42)
-        var rngB = SeededGenerator(seed: 42)
+        var rngA = SplitMix64(seed: 42)
+        var rngB = SplitMix64(seed: 42)
 
         for _ in 0..<50 {
             let a = try sampler.sample(
@@ -463,7 +453,7 @@ struct VibrationalSamplingTests {
             * AtomicUnits.bohrToAngstrom * AtomicUnits.bohrToAngstrom
             / AtomicUnits.auToFs
 
-        var rng = SeededGenerator(seed: 0x05EED_0005)
+        var rng = SplitMix64(seed: 0x05EED_0005)
         let sampleCount = 4000
 
         var maxLDeviation = 0.0
@@ -510,6 +500,158 @@ struct VibrationalSamplingTests {
             #expect(abs(meanNormal[i]) < 0.03)
             #expect(abs(meanSquare[i] - 1.0 / 3.0) < 0.02)
             #expect(abs(meanFourth[i] - 1.0 / 5.0) < 0.02)
+        }
+    }
+}
+
+@Suite("Shared core helpers")
+struct SharedHelperTests {
+
+    private let parameters = LEPSParameters(
+        De: 457.7,  // kJ/mol
+        alpha: 1.942,  // Angstrom^-1
+        r_e: 0.741,  // Angstrom
+        delta: (1.0 - 0.106) / (1.0 + 0.106)
+    )
+
+    @Test("SplitMix64 is deterministic and seed-dependent")
+    func splitMixDeterminism() {
+        var a = SplitMix64(seed: 42)
+        var b = SplitMix64(seed: 42)
+        var c = SplitMix64(seed: 43)
+
+        var streamsDiffer = false
+
+        for _ in 0..<1000 {
+            let x = a.next()
+            #expect(x == b.next())
+            if x != c.next() {
+                streamsDiffer = true
+            }
+        }
+
+        #expect(streamsDiffer)
+    }
+
+    @Test("SplitMix64 matches the reference stream for seed 0")
+    func splitMixReference() {
+        var rng = SplitMix64(seed: 0)
+        #expect(rng.next() == 0xE220_A839_7B1D_CDAF)
+    }
+
+    @Test("morsePotentialHartree reproduces the well depth and asymptote")
+    func morsePotentialHelper() {
+        let reBohr = Double(parameters.r_e) * AtomicUnits.angstromToBohr
+        let deHartree = Double(parameters.De) * AtomicUnits.kJPerMolToHartree
+
+        #expect(
+            abs(morsePotentialHartree(rBohr: reBohr, parameters: parameters)
+                + deHartree) < 1.0e-12
+        )
+        #expect(
+            abs(morsePotentialHartree(rBohr: 30.0, parameters: parameters)) < 1.0e-12
+        )
+
+        // consistent with the kJ/mol helper under the unit conversion
+        let rBohr = 1.5
+        #expect(
+            abs(morsePotentialHartree(rBohr: rBohr, parameters: parameters)
+                - morsePotentialKJPerMol(
+                    r: rBohr * AtomicUnits.bohrToAngstrom,
+                    parameters: parameters
+                ) * AtomicUnits.kJPerMolToHartree) < 1.0e-15
+        )
+    }
+
+    @Test(
+        "morseEigenenergyHartree matches the Double-precision closed form",
+        arguments: [0, 1, 7, 15]
+    )
+    func morseEigenenergyHelper(v: Int) {
+        let energy = morseEigenenergyHartree(
+            v: v,
+            reducedMassAu: reducedMass,
+            parameters: parameters
+        )
+
+        // the independent oracle uses Double literals; rounding the
+        // parameters through Float shifts the spectrum by ~1e-8 Hartree
+        #expect(abs(energy - morseEigenenergy(v)) < 1.0e-7)
+        #expect(energy < 0.0)
+    }
+
+    @Test(
+        "morseTurningPointsBohr invert the bare Morse potential",
+        arguments: [0, 8, 15]
+    )
+    func morseTurningPointsHelper(v: Int) throws {
+        let energy = morseEigenenergyHartree(
+            v: v,
+            reducedMassAu: reducedMass,
+            parameters: parameters
+        )
+        let turningPoints = try #require(
+            morseTurningPointsBohr(energyHartree: energy, parameters: parameters)
+        )
+
+        let reBohr = Double(parameters.r_e) * AtomicUnits.angstromToBohr
+        #expect(turningPoints.rIn < reBohr)
+        #expect(reBohr < turningPoints.rOut)
+        #expect(
+            abs(morsePotentialHartree(rBohr: turningPoints.rIn, parameters: parameters)
+                - energy) < 1.0e-10
+        )
+        #expect(
+            abs(morsePotentialHartree(rBohr: turningPoints.rOut, parameters: parameters)
+                - energy) < 1.0e-10
+        )
+    }
+
+    @Test("morseTurningPointsBohr returns nil outside the bound range (-De, 0)")
+    func morseTurningPointsUnbound() {
+        let deHartree = Double(parameters.De) * AtomicUnits.kJPerMolToHartree
+
+        #expect(
+            morseTurningPointsBohr(energyHartree: -deHartree, parameters: parameters) == nil
+        )
+        #expect(
+            morseTurningPointsBohr(energyHartree: -2.0 * deHartree, parameters: parameters) == nil
+        )
+        #expect(
+            morseTurningPointsBohr(energyHartree: 0.0, parameters: parameters) == nil
+        )
+        #expect(
+            morseTurningPointsBohr(energyHartree: 0.1, parameters: parameters) == nil
+        )
+    }
+
+    @Test("makeDVRGrid builds uniform interior points")
+    func dvrGridHelper() throws {
+        let grid = try makeDVRGrid(rMin: 0.5, rMax: 3.0, interiorCount: 4)
+
+        // dr = 2.5 / 5 = 0.5; the Dirichlet boundaries sit on 0.5 and 3.0
+        #expect(grid == [1.0, 1.5, 2.0, 2.5])
+    }
+
+    @Test("makeDVRGrid rejects invalid counts and bounds")
+    func dvrGridValidation() {
+        #expect(throws: LEPSQCTError.self) {
+            try makeDVRGrid(rMin: 0.5, rMax: 3.0, interiorCount: 1)
+        }
+        #expect(throws: LEPSQCTError.self) {
+            try makeDVRGrid(rMin: 0.5, rMax: 3.0, interiorCount: 0)
+        }
+        #expect(throws: LEPSQCTError.self) {
+            try makeDVRGrid(rMin: 3.0, rMax: 0.5, interiorCount: 10)
+        }
+        #expect(throws: LEPSQCTError.self) {
+            try makeDVRGrid(rMin: 1.0, rMax: 1.0, interiorCount: 10)
+        }
+        #expect(throws: LEPSQCTError.self) {
+            try makeDVRGrid(rMin: .nan, rMax: 3.0, interiorCount: 10)
+        }
+        #expect(throws: LEPSQCTError.self) {
+            try makeDVRGrid(rMin: 0.5, rMax: .infinity, interiorCount: 10)
         }
     }
 }

@@ -1,11 +1,12 @@
 import Foundation
 import PackagePlugin
 
-// Compiles the target's .metal sources into default.metallib for plain
-// `swift build` runs. SwiftPM itself only copies the raw .metal sources into
-// the resource bundle, so without this plugin the compiled library would be
-// missing and makeDefaultLibrary(bundle:) would fail. Xcode compiles shaders
-// on its own and does not need this plugin's output.
+// Compiles the target's .metal sources into a target-unique metallib for
+// plain `swift build` runs. SwiftPM itself only copies the raw .metal sources
+// into the resource bundle, so without this plugin the compiled library would
+// be missing and loading from Bundle.module would fail. The target-unique
+// name avoids collisions with another target's default.metallib. Xcode
+// compiles shaders on its own and does not need this plugin's output.
 @main
 struct MetalCompilePlugin: BuildToolPlugin {
     func createBuildCommands(context: PluginContext, target: Target) throws -> [Command] {
@@ -57,11 +58,11 @@ struct MetalCompilePlugin: BuildToolPlugin {
             )
         }
 
-        let library = workDirectory.appendingPathComponent("default.metallib")
+        let library = workDirectory.appendingPathComponent("\(target.name).metallib")
 
         commands.append(
             .buildCommand(
-                displayName: "Archiving default.metallib",
+                displayName: "Archiving \(target.name).metallib",
                 executable: URL(fileURLWithPath: "/usr/bin/xcrun"),
                 arguments:
                     ["-sdk", "macosx", "metallib"]

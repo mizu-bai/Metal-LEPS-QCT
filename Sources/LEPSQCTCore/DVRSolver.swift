@@ -21,6 +21,34 @@ public struct DVRState {
     public let wavefunctions: [Double]
 }
 
+// Uniform interior-point grid for the sine-DVR convention above: returns
+// interiorCount points rMin + dr * (i + 1) with dr = (rMax - rMin) /
+// (interiorCount + 1), so the Dirichlet boundaries psi = 0 fall exactly on
+// rMin and rMax.
+public func makeDVRGrid(rMin: Double, rMax: Double, interiorCount: Int) throws -> [Double] {
+    guard interiorCount >= 2 else {
+        throw LEPSQCTError.invalidParameter(
+            "interiorCount must be at least 2"
+        )
+    }
+
+    guard rMin.isFinite, rMax.isFinite, rMin < rMax else {
+        throw LEPSQCTError.invalidParameter(
+            "rMin and rMax must be finite with rMin < rMax"
+        )
+    }
+
+    let dr = (rMax - rMin) / Double(interiorCount + 1)
+
+    return (0..<interiorCount).map { rMin + dr * Double($0 + 1) }
+}
+
+// Colbert-Miller sine-DVR on a uniform interior-point grid. Convention:
+// rGrid supplies strictly interior, uniformly spaced points; Dirichlet
+// boundary conditions (psi = 0) sit one spacing dr outside rGrid.first and
+// rGrid.last, so the implicit box is [rGrid.first - dr, rGrid.last + dr].
+// Use makeDVRGrid(rMin:rMax:interiorCount:) to build a grid whose implicit
+// box boundaries land exactly on rMin and rMax.
 public func dvrSolve(diatomicState: DiatomicState, rGrid: [Double], vGrid: [Double])
     throws -> (DiatomicState, DVRState)
 {
