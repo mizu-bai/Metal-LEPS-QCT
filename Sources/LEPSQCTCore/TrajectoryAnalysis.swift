@@ -185,3 +185,208 @@ public func classifyTrajectory(
 
     return .unresolvedComplex
 }
+
+// Impact-parameter distribution of the incoming A + BC collision.
+public enum ImpactParameterDistribution: Equatable, Sendable {
+    case fixed(Double)  // Angstrom
+    case diskUniform(bMax: Double)  // uniform over the collision disk, Angstrom
+}
+
+// Draw one impact parameter in Angstrom. Disk-uniform sampling uses
+// b = bMax * sqrt(u), which spreads trajectories uniformly over the collision
+// disk area (radial density P(b) = 2 b / bMax^2) — the weighting required for
+// the integral cross section sigma(E) = pi * bMax^2 * P_r.
+public func sampleImpactParameter<G: RandomNumberGenerator>(
+    _ distribution: ImpactParameterDistribution,
+    using generator: inout G
+) throws -> Double {
+    switch distribution {
+    case .fixed(let b):
+        guard b.isFinite, b >= 0.0 else {
+            throw LEPSQCTError.invalidParameter(
+                "fixed impact parameter must be finite and non-negative"
+            )
+        }
+
+        return b
+
+    case .diskUniform(let bMax):
+        guard bMax.isFinite, bMax >= 0.0 else {
+            throw LEPSQCTError.invalidParameter(
+                "bMax must be finite and non-negative"
+            )
+        }
+
+        let u = Double.random(in: 0.0...1.0, using: &generator)
+
+        return bMax * sqrt(u)
+    }
+}
+
+// Integral reaction cross section from a disk-uniform trajectory ensemble:
+// sigma(E) = pi * bMax^2 * P_r with the binomial standard error of P_r scaled
+// by the same disk area.
+public struct CrossSectionEstimate: Equatable, Sendable {
+    public let crossSection: Double  // Angstrom^2
+    public let standardError: Double  // Angstrom^2 (binomial SE)
+    public let probability: Double
+    public let reactiveCount: Int
+    public let validCount: Int
+}
+
+public func estimateCrossSection(
+    reactiveCount: Int,
+    validCount: Int,
+    bMax: Double
+) throws -> CrossSectionEstimate {
+    guard validCount > 0 else {
+        throw LEPSQCTError.invalidParameter(
+            "validCount must be greater than zero"
+        )
+    }
+
+    guard reactiveCount >= 0, reactiveCount <= validCount else {
+        throw LEPSQCTError.invalidParameter(
+            "reactiveCount must lie in 0...\(validCount)"
+        )
+    }
+
+    guard bMax.isFinite, bMax >= 0.0 else {
+        throw LEPSQCTError.invalidParameter(
+            "bMax must be finite and non-negative"
+        )
+    }
+
+    let p = Double(reactiveCount) / Double(validCount)
+    let diskArea = Double.pi * bMax * bMax
+
+    return CrossSectionEstimate(
+        crossSection: diskArea * p,
+        standardError: diskArea * sqrt(p * (1.0 - p) / Double(validCount)),
+        probability: p,
+        reactiveCount: reactiveCount,
+        validCount: validCount
+    )
+}
+
+// Batched conservation diagnostics over an ensemble of trajectories: energy,
+// linear momentum, and angular momentum drift between the initial and final
+// phase space.
+public struct ConservationStats: Equatable, Sendable {
+    public let maxEnergyDrift: Double  // kJ/mol
+    public let rmsEnergyDrift: Double  // kJ/mol
+    public let maxMomentumDrift: Double  // amu * Angstrom / fs
+    public let maxAngularMomentumDrift: Double  // amu * Angstrom^2 / fs
+}
+
+// Evaluate conservation drift for a whole batch. Positions in Angstrom,
+// momenta in amu * Angstrom / fs, masses in amu; every array holds
+// trajectoryCount * 3 atoms in trajectory-major order. The potential energies
+// come from exactly two batched GPU dispatches (initial and final); kinetic
+// energies and the momentum sums are accumulated in Double precision
+// (1 amu * Angstrom^2 / fs^2 = 1e4 kJ/mol).
+public func evaluateConservationStats(
+    calculator: LEPSPotentialCalculator,
+    initialPositions: [simd_float3],
+    initialMomenta: [simd_float3],
+    finalPositions: [simd_float3],
+    finalMomenta: [simd_float3],
+    masses: [Double]
+) throws -> ConservationStats {
+    guard masses.count == 3 else {
+        throw LEPSQCTError.invalidAtomCount(
+            expected: 3,
+            actual: masses.count
+        )
+    }
+
+    guard masses.allSatisfy({ $0.isFinite && $0 > 0.0 }) else {
+        throw LEPSQCTError.invalidParameter(
+            "every mass must be finite and greater than zero"
+        )
+    }
+
+    guard initialPositions.count == initialMomenta.count else {
+        throw LEPSQCTError.mismatchedBufferCounts(
+            positionsCount: initialPositions.count,
+            momentaCount: initialMomenta.count
+        )
+    }
+
+    guard finalPositions.count == finalMomenta.count else {
+        throw LEPSQCTError.mismatchedBufferCounts(
+            positionsCount: finalPositions.count,
+            momentaCount: finalMomenta.count
+        )
+    }
+
+    guard initialPositions.count == finalPositions.count else {
+        throw LEPSQCTError.invalidParameter(
+            "initial and final arrays must hold the same number of atoms"
+        )
+    }
+
+    guard initialPositions.count > 0, initialPositions.count % 3 == 0 else {
+        throw LEPSQCTError.invalidConfigurationCount(
+            positionsCount: initialPositions.count,
+            atomCount: 3
+        )
+    }
+
+    // two batched GPU dispatches total, one per endpoint of the ensemble
+    let initialPE = try calculator.calculateEnergy(initialPositions)
+    let finalPE = try calculator.calculateEnergy(finalPositions)
+
+    let trajectoryCount = initialPositions.count / 3
+
+    var maxEnergyDrift = 0.0
+    var sumSquaredEnergyDrift = 0.0
+    var maxMomentumDrift = 0.0
+    var maxAngularMomentumDrift = 0.0
+
+    for t in 0..<trajectoryCount {
+        let offset = t * 3
+
+        var initialKE = 0.0
+        var finalKE = 0.0
+        var initialP = simd_double3.zero
+        var finalP = simd_double3.zero
+        var initialL = simd_double3.zero
+        var finalL = simd_double3.zero
+
+        for i in 0..<3 {
+            let r0 = simd_double3(initialPositions[offset + i])
+            let p0 = simd_double3(initialMomenta[offset + i])
+            let r1 = simd_double3(finalPositions[offset + i])
+            let p1 = simd_double3(finalMomenta[offset + i])
+
+            initialKE += 0.5 * simd_length_squared(p0) / masses[i] * 1.0e4
+            finalKE += 0.5 * simd_length_squared(p1) / masses[i] * 1.0e4
+
+            initialP += p0
+            finalP += p1
+
+            initialL += simd_cross(r0, p0)
+            finalL += simd_cross(r1, p1)
+        }
+
+        let energyDrift = abs(
+            (finalKE + Double(finalPE[t])) - (initialKE + Double(initialPE[t]))
+        )
+
+        maxEnergyDrift = max(maxEnergyDrift, energyDrift)
+        sumSquaredEnergyDrift += energyDrift * energyDrift
+        maxMomentumDrift = max(maxMomentumDrift, simd_length(finalP - initialP))
+        maxAngularMomentumDrift = max(
+            maxAngularMomentumDrift,
+            simd_length(finalL - initialL)
+        )
+    }
+
+    return ConservationStats(
+        maxEnergyDrift: maxEnergyDrift,
+        rmsEnergyDrift: sqrt(sumSquaredEnergyDrift / Double(trajectoryCount)),
+        maxMomentumDrift: maxMomentumDrift,
+        maxAngularMomentumDrift: maxAngularMomentumDrift
+    )
+}

@@ -538,3 +538,314 @@ struct TrajectoryClassificationTests {
         }
     }
 }
+
+@Suite("QCT observables and conservation")
+struct QCTObservableTests {
+
+    @Test("fixed impact parameter returns the exact value")
+    func fixedImpactParameter() throws {
+        var rng = SplitMix64(seed: 42)
+
+        #expect(try sampleImpactParameter(.fixed(0.0), using: &rng) == 0.0)
+        #expect(try sampleImpactParameter(.fixed(1.25), using: &rng) == 1.25)
+    }
+
+    @Test("disk-uniform sampling matches the collision-disk moments")
+    func diskUniformMoments() throws {
+        let bMax = 1.5
+        var rng = SplitMix64(seed: 0xB0B_2026)
+        let sampleCount = 20_000
+
+        var sum = 0.0
+        var sumSquared = 0.0
+
+        for _ in 0..<sampleCount {
+            let b = try sampleImpactParameter(
+                .diskUniform(bMax: bMax),
+                using: &rng
+            )
+
+            #expect(b >= 0.0)
+            #expect(b <= bMax)
+
+            sum += b
+            sumSquared += b * b
+        }
+
+        let mean = sum / Double(sampleCount)
+        let meanSquare = sumSquared / Double(sampleCount)
+
+        // radial density P(b) = 2 b / bMax^2 gives <b> = 2/3 bMax and
+        // <b^2> = 1/2 bMax^2; the tolerances are about four Monte Carlo
+        // standard errors at N = 20000
+        #expect(abs(mean - 2.0 / 3.0 * bMax) < 0.01)
+        #expect(abs(meanSquare - 0.5 * bMax * bMax) < 0.02)
+    }
+
+    @Test("rejects invalid fixed impact parameters", arguments: [-1.0, .nan, .infinity])
+    func invalidFixedB(b: Double) {
+        var rng = SplitMix64(seed: 1)
+
+        #expect(throws: LEPSQCTError.self) {
+            try sampleImpactParameter(.fixed(b), using: &rng)
+        }
+    }
+
+    @Test("rejects invalid bMax", arguments: [-1.0, .nan, .infinity])
+    func invalidBMax(bMax: Double) {
+        var rng = SplitMix64(seed: 1)
+
+        #expect(throws: LEPSQCTError.self) {
+            try sampleImpactParameter(.diskUniform(bMax: bMax), using: &rng)
+        }
+    }
+
+    @Test("cross section follows pi bMax^2 p with the binomial standard error")
+    func crossSectionFormula() throws {
+        let estimate = try estimateCrossSection(
+            reactiveCount: 250,
+            validCount: 1000,
+            bMax: 1.5
+        )
+
+        let p = 0.25
+        let diskArea = Double.pi * 1.5 * 1.5
+
+        #expect(estimate.probability == p)
+        #expect(estimate.reactiveCount == 250)
+        #expect(estimate.validCount == 1000)
+        #expect(abs(estimate.crossSection - diskArea * p) < 1.0e-12)
+        #expect(
+            abs(estimate.standardError - diskArea * sqrt(p * (1.0 - p) / 1000.0))
+                < 1.0e-12
+        )
+    }
+
+    @Test(
+        "fully reactive and non-reactive ensembles have zero standard error",
+        arguments: [0, 1000]
+    )
+    func crossSectionEdges(reactiveCount: Int) throws {
+        let estimate = try estimateCrossSection(
+            reactiveCount: reactiveCount,
+            validCount: 1000,
+            bMax: 1.5
+        )
+
+        let diskArea = Double.pi * 1.5 * 1.5
+
+        #expect(estimate.crossSection == (reactiveCount == 0 ? 0.0 : diskArea))
+        #expect(estimate.standardError == 0.0)
+    }
+
+    @Test("zero bMax gives a vanishing cross section")
+    func zeroBMax() throws {
+        let estimate = try estimateCrossSection(
+            reactiveCount: 5,
+            validCount: 10,
+            bMax: 0.0
+        )
+
+        #expect(estimate.probability == 0.5)
+        #expect(estimate.crossSection == 0.0)
+        #expect(estimate.standardError == 0.0)
+    }
+
+    @Test("rejects invalid cross section inputs")
+    func invalidCrossSectionInputs() {
+        // (reactiveCount, validCount, bMax) combinations that must throw
+        let invalid: [(Int, Int, Double)] = [
+            (0, 0, 1.5),  // no resolved trajectories
+            (1, -5, 1.5),  // negative validCount
+            (-1, 10, 1.5),  // negative reactiveCount
+            (11, 10, 1.5),  // more reactive than valid
+            (5, 10, -1.5),  // negative bMax
+            (5, 10, .nan),
+            (5, 10, .infinity),
+        ]
+
+        for (reactiveCount, validCount, bMax) in invalid {
+            #expect(throws: LEPSQCTError.self) {
+                try estimateCrossSection(
+                    reactiveCount: reactiveCount,
+                    validCount: validCount,
+                    bMax: bMax
+                )
+            }
+        }
+    }
+
+    // two bound ro-vibrational H2 orbits in one batch, each with a stationary
+    // spectator far away so nothing seals before the full 500 steps
+    private let orbitPositions: [simd_float3] = [
+        simd_float3(50.0, 0.0, 0.0),
+        simd_float3(0.0, 0.0, 0.0),
+        simd_float3(0.741, 0.0, 0.0),
+        simd_float3(-50.0, 0.0, 0.0),
+        simd_float3(0.0, 30.0, 0.0),
+        simd_float3(0.741, 30.0, 0.0),
+    ]
+    private let orbitMomenta: [simd_float3] = [
+        .zero,
+        simd_float3(0.0, -0.02, 0.0),
+        simd_float3(0.0, 0.02, 0.0),
+        .zero,
+        simd_float3(0.02, 0.0, 0.0),
+        simd_float3(-0.02, 0.0, 0.0),
+    ]
+
+    @Test(
+        "batched conservation stats stay small for bound H2 orbits",
+        .enabled(if: metalAvailable)
+    )
+    func batchedConservation() throws {
+        let (finalPositions, finalMomenta) = try integrate(
+            positions: orbitPositions,
+            momenta: orbitMomenta,
+            timeStep: 0.05,
+            totalSteps: 500
+        )
+
+        // both orbits must actually have propagated
+        #expect(finalPositions != orbitPositions)
+
+        let calculator = try LEPSPotentialCalculator(parameters: lepsParameters)
+        let stats = try evaluateConservationStats(
+            calculator: calculator,
+            initialPositions: orbitPositions,
+            initialMomenta: orbitMomenta,
+            finalPositions: finalPositions,
+            finalMomenta: finalMomenta,
+            masses: massesAmu
+        )
+
+        #expect(stats.maxEnergyDrift.isFinite)
+        #expect(stats.rmsEnergyDrift.isFinite)
+        #expect(stats.maxMomentumDrift.isFinite)
+        #expect(stats.maxAngularMomentumDrift.isFinite)
+
+        #expect(stats.maxEnergyDrift < 0.1)
+        #expect(stats.rmsEnergyDrift <= stats.maxEnergyDrift)
+        #expect(stats.maxMomentumDrift < 1.0e-4)
+        #expect(stats.maxAngularMomentumDrift < 1.0e-4)
+    }
+
+    @Test("conservation stats reject invalid inputs", .enabled(if: metalAvailable))
+    func conservationValidation() throws {
+        let calculator = try LEPSPotentialCalculator(parameters: lepsParameters)
+
+        let positions = Array(orbitPositions.prefix(3))
+        let momenta = Array(orbitMomenta.prefix(3))
+
+        func evaluate(
+            initialPositions: [simd_float3],
+            initialMomenta: [simd_float3],
+            finalPositions: [simd_float3],
+            finalMomenta: [simd_float3],
+            masses: [Double]
+        ) throws {
+            _ = try evaluateConservationStats(
+                calculator: calculator,
+                initialPositions: initialPositions,
+                initialMomenta: initialMomenta,
+                finalPositions: finalPositions,
+                finalMomenta: finalMomenta,
+                masses: masses
+            )
+        }
+
+        #expect(throws: LEPSQCTError.invalidAtomCount(expected: 3, actual: 2)) {
+            try evaluate(
+                initialPositions: positions,
+                initialMomenta: momenta,
+                finalPositions: positions,
+                finalMomenta: momenta,
+                masses: [1.008, 1.008]
+            )
+        }
+
+        for mass in [0.0, -1.0, .nan, .infinity] {
+            #expect(throws: LEPSQCTError.self) {
+                try evaluate(
+                    initialPositions: positions,
+                    initialMomenta: momenta,
+                    finalPositions: positions,
+                    finalMomenta: momenta,
+                    masses: [1.008, mass, 1.008]
+                )
+            }
+        }
+
+        #expect(
+            throws: LEPSQCTError.mismatchedBufferCounts(
+                positionsCount: 3,
+                momentaCount: 6
+            )
+        ) {
+            try evaluate(
+                initialPositions: positions,
+                initialMomenta: momenta + momenta,
+                finalPositions: positions,
+                finalMomenta: momenta,
+                masses: massesAmu
+            )
+        }
+
+        #expect(
+            throws: LEPSQCTError.mismatchedBufferCounts(
+                positionsCount: 3,
+                momentaCount: 6
+            )
+        ) {
+            try evaluate(
+                initialPositions: positions,
+                initialMomenta: momenta,
+                finalPositions: positions,
+                finalMomenta: momenta + momenta,
+                masses: massesAmu
+            )
+        }
+
+        // initial and final ensembles differ in size
+        #expect(throws: LEPSQCTError.self) {
+            try evaluate(
+                initialPositions: positions,
+                initialMomenta: momenta,
+                finalPositions: orbitPositions,
+                finalMomenta: orbitMomenta,
+                masses: massesAmu
+            )
+        }
+
+        #expect(
+            throws: LEPSQCTError.invalidConfigurationCount(
+                positionsCount: 0,
+                atomCount: 3
+            )
+        ) {
+            try evaluate(
+                initialPositions: [],
+                initialMomenta: [],
+                finalPositions: [],
+                finalMomenta: [],
+                masses: massesAmu
+            )
+        }
+
+        let four = [simd_float3](repeating: .zero, count: 4)
+        #expect(
+            throws: LEPSQCTError.invalidConfigurationCount(
+                positionsCount: 4,
+                atomCount: 3
+            )
+        ) {
+            try evaluate(
+                initialPositions: four,
+                initialMomenta: four,
+                finalPositions: four,
+                finalMomenta: four,
+                masses: massesAmu
+            )
+        }
+    }
+}
