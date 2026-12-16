@@ -1,4 +1,5 @@
 import Foundation
+import LEPSQCTCore
 import simd
 
 // LEPS parameters for H + H2 System
@@ -39,7 +40,82 @@ let initialSeparation = 10.0  // Angstrom
 
 let massesAmu = [1.008, 1.008, 1.008]
 
+// the GPU kernels are hardwired to 3 atoms
+precondition(massesAmu.count == calculator.atomCount,
+             "integrator expects \(calculator.atomCount) atoms")
+
 let trajectoryCount = 1_000_000
+
+// cross-validation: DVR vs WKB vs the analytic Morse eigenenergy
+do {
+    let massB = massesAmu[1]
+    let massC = massesAmu[2]
+    let bcReducedMassAu = (massB * massC) / (massB + massC) * AtomicUnits.amuToAu
+
+    let initialDiatomicState = DiatomicState(
+        v: vibrationalLevel,
+        J: rotationalLevel,
+        reducedMass: bcReducedMassAu,
+        energy: 0.0
+    )
+
+    // DVR on the grid the sampler used before
+    let rMinBohr = 0.3 * AtomicUnits.angstromToBohr
+    let rMaxBohr = 4.0 * AtomicUnits.angstromToBohr
+    let pointCount = 500
+    let gridCount = pointCount - 1
+    let dr = (rMaxBohr - rMinBohr) / Double(pointCount)
+
+    var rGrid = [Double](repeating: 0.0, count: gridCount)
+    var vGrid = [Double](repeating: 0.0, count: gridCount)
+
+    for i in 0..<gridCount {
+        rGrid[i] = (rMinBohr + dr) + Double(i) * dr
+        vGrid[i] = H2PotentialHartree(rGrid[i])
+    }
+
+    let (dvrDiatomic, _) = dvrSolve(
+        diatomicState: initialDiatomicState,
+        rGrid: rGrid,
+        vGrid: vGrid
+    )
+
+    let (wkbDiatomic, wkbTurningPoints) = wkbSolve(
+        diatomicState: initialDiatomicState,
+        potentialFn: H2PotentialHartree,
+        rBounds: (
+            0.3 * AtomicUnits.angstromToBohr,
+            10.0 * AtomicUnits.angstromToBohr
+        )
+    )
+
+    // exact Morse bound spectrum: E_v = -(alpha^2 / 2mu) * (lambda - v - 1/2)^2
+    let alphaBohr = Double(parameters.alpha) * AtomicUnits.bohrToAngstrom
+    let deHartree = Double(parameters.De) * AtomicUnits.kJPerMolToHartree
+    let lambda = sqrt(2.0 * bcReducedMassAu * deHartree) / alphaBohr
+    let morseEnergy =
+        -(alphaBohr * alphaBohr / (2.0 * bcReducedMassAu))
+        * pow(lambda - Double(vibrationalLevel) - 0.5, 2.0)
+
+    print(
+        "Vibrational quantization (v=\(vibrationalLevel), J=\(rotationalLevel)):"
+    )
+    print(
+        "  DVR   E = \(dvrDiatomic.energy * AtomicUnits.HartreeToKJPerMol) kJ/mol"
+    )
+    print(
+        "  WKB   E = \(wkbDiatomic.energy * AtomicUnits.HartreeToKJPerMol) kJ/mol"
+    )
+    print(
+        "  Morse E = \(morseEnergy * AtomicUnits.HartreeToKJPerMol) kJ/mol (analytic)"
+    )
+    print(
+        "  WKB turning points: r_in = \(wkbTurningPoints.rIn * AtomicUnits.bohrToAngstrom)"
+            + " Angstrom, r_out = \(wkbTurningPoints.rOut * AtomicUnits.bohrToAngstrom)"
+            + " Angstrom"
+    )
+    print()
+}
 
 nonisolated(unsafe) let sampler = InitialStateSampler()
 
@@ -88,8 +164,7 @@ let integrator = VelocityVerletIntegrator(
 )
 
 let timeStep: Float = 0.1  // fs
-let stepsPerBlock: UInt32 = 100
-let blockCount: UInt32 = 100
+let totalSteps: UInt32 = 10_000
 
 // prepare GPU buffers once
 let massesFloat = massesAmu.map { Float($0) }
@@ -99,13 +174,13 @@ integrator.prepare(
     masses: massesFloat
 )
 
-for _ in 0..<blockCount {
-    integrator.dispatch(
-        parameters: parameters,
-        timeStep: timeStep,
-        totalSteps: stepsPerBlock
-    )
-}
+// single dispatch so Kahan compensation spans the whole trajectory; the
+// kernel breaks out early once a trajectory is sealed
+integrator.dispatch(
+    parameters: parameters,
+    timeStep: timeStep,
+    totalSteps: totalSteps
+)
 
 (positionsBatch, momentaBatch) = integrator.finalize()
 

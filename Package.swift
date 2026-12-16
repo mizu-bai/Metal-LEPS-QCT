@@ -5,15 +5,36 @@ import PackageDescription
 
 let package = Package(
     name: "Metal-LEPS-QCT",
+    platforms: [
+        .macOS(.v13)  // Swift Charts
+    ],
     targets: [
         // Targets are the basic building blocks of a package, defining a module or a test suite.
-        // Targets can depend on other targets in this package and products from dependencies.
-        .executableTarget(
-            name: "Metal-LEPS-QCT",
+        .plugin(
+            name: "MetalCompilePlugin",
+            capability: .buildTool()
+        ),
+        .target(
+            name: "LEPSQCTCore",
             resources: [
                 .process("LEPSPotential.metal"),
                 .process("Kernels.metal"),
+            ],
+            plugins: [
+                .plugin(name: "MetalCompilePlugin")
             ]
+        ),
+        .executableTarget(
+            name: "Metal-LEPS-QCT",
+            dependencies: ["LEPSQCTCore"]
+        ),
+        .executableTarget(
+            name: "PlotTool",
+            dependencies: ["LEPSQCTCore"]
+        ),
+        .testTarget(
+            name: "Metal-LEPS-QCTTests",
+            dependencies: ["LEPSQCTCore"]
         )
     ]
 )

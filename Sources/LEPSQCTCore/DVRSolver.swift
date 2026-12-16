@@ -1,20 +1,27 @@
 import Accelerate
 import Foundation
 
-struct DiatomicState {
-    let v: Int
-    let J: Double
-    let reducedMass: Double
-    let energy: Double
+public struct DiatomicState {
+    public let v: Int
+    public let J: Double
+    public let reducedMass: Double
+    public let energy: Double
+
+    public init(v: Int, J: Double, reducedMass: Double, energy: Double) {
+        self.v = v
+        self.J = J
+        self.reducedMass = reducedMass
+        self.energy = energy
+    }
 }
 
-struct DVRState {
-    let rGrid: [Double]
-    let energies: [Double]
-    let wavefunctions: [Double]
+public struct DVRState {
+    public let rGrid: [Double]
+    public let energies: [Double]
+    public let wavefunctions: [Double]
 }
 
-func dvrSolve(diatomicState: DiatomicState, rGrid: [Double], vGrid: [Double])
+public func dvrSolve(diatomicState: DiatomicState, rGrid: [Double], vGrid: [Double])
     -> (DiatomicState, DVRState)
 {
     // 1. grid

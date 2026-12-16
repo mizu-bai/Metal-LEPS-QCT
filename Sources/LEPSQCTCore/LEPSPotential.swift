@@ -1,14 +1,21 @@
 import Metal
 import simd
 
-struct LEPSParameters {
-    var De: Float  // kJ/mol
-    var alpha: Float  // Angstrom^-1
-    var r_e: Float  // Angstrom
-    var delta: Float  // Sato parameter related value: (1.0f - S) / (1.0f + S)
+public struct LEPSParameters {
+    public var De: Float  // kJ/mol
+    public var alpha: Float  // Angstrom^-1
+    public var r_e: Float  // Angstrom
+    public var delta: Float  // Sato parameter related value: (1.0f - S) / (1.0f + S)
+
+    public init(De: Float, alpha: Float, r_e: Float, delta: Float) {
+        self.De = De
+        self.alpha = alpha
+        self.r_e = r_e
+        self.delta = delta
+    }
 }
 
-struct LEPSPotentialCalculator {
+public struct LEPSPotentialCalculator {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
 
@@ -40,9 +47,7 @@ struct LEPSPotentialCalculator {
         self.commandQueue = _commandQueue
 
         // load metal library
-        guard
-            let library = try? _device.makeDefaultLibrary(bundle: Bundle.module)
-        else {
+        guard let library = try? MetalLibraryLoader.load(_device) else {
             fatalError()
         }
 

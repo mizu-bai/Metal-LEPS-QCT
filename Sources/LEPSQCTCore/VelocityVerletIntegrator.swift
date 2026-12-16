@@ -1,7 +1,7 @@
 import Metal
 import simd
 
-class VelocityVerletIntegrator {
+public class VelocityVerletIntegrator {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let integrationPipeline: MTLComputePipelineState
@@ -26,9 +26,7 @@ class VelocityVerletIntegrator {
 
         self.commandQueue = _commandQueue
 
-        guard
-            let library = try? _device.makeDefaultLibrary(bundle: Bundle.module)
-        else {
+        guard let library = try? MetalLibraryLoader.load(_device) else {
             fatalError()
         }
 

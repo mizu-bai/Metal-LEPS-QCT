@@ -5,6 +5,10 @@
 
 .clangd
 
+# Local AI tools & generated plots
+.zcode/
+*.png
+
 # Bad Apple
 .DS_Store
 

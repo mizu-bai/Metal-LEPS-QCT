@@ -11,11 +11,38 @@ using namespace metal;
 // - mass: amu
 static constexpr constant float kUnitFactor = 1.0e-04f;
 
+// Pairwise separation beyond which a trajectory outcome is sealed: the
+// potential's pair forces fall off as exp(-alpha * r) and are negligible
+// there, so the atoms only coast and can no longer react.
+static constexpr constant float kSealedDistance = 10.0f;  // Angstrom
+
 template <unsigned int N> struct PhaseSpace {
     float3 positions[N];
     float3 momenta[N];
     float3 positionCorrections[N]; // Kahan Summation
 };
+
+// all pairs are farther apart than kSealedDistance and moving apart
+template <unsigned int N>
+inline bool trajectoryIsSealed(const thread PhaseSpace<N>& space, constant float* masses) {
+    for (unsigned int i = 0; i < N; ++i) {
+        for (unsigned int j = i + 1; j < N; ++j) {
+            float3 dr = space.positions[i] - space.positions[j];
+
+            if (length(dr) <= kSealedDistance) {
+                return false;
+            }
+
+            float3 dv = space.momenta[i] / masses[i] - space.momenta[j] / masses[j];
+
+            if (dot(dr, dv) <= 0.0f) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
 
 template <typename PotentialType>
 inline void
@@ -41,6 +68,10 @@ performVelocityVerletIntegration(device float3* globalPositions, device float3* 
     potential.calculateEnergyAndForces(phaseSpace.positions, &energy, forces, 0);
 
     for (uint step = 0; step < totalSteps; ++step) {
+        if (trajectoryIsSealed(phaseSpace, masses)) {
+            break;
+        }
+
         // 1. positions update
         for (unsigned int i = 0; i < N; ++i) {
             float m = masses[i];

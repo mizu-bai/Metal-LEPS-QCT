@@ -159,7 +159,7 @@ struct LEPSPotential {
 
         // net force correction
         float3 f_net = fA + fB + fC;
-        float3 f_corr = f_net * 0.33333333f;
+        float3 f_corr = f_net / float(atomCount);
 
         forces[offset + 0] = fA - f_corr; // A
         forces[offset + 1] = fB - f_corr; // B

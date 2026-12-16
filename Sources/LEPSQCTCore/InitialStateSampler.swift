@@ -1,12 +1,14 @@
 import Foundation
 import simd
 
-class InitialStateSampler {
+public class InitialStateSampler {
     private var J: Double = 0.0
     private var masses: [Double] = []
-    private var pool: [(r: Double, p: Double)] = []
+    public var pool: [(r: Double, p: Double)] = []
 
-    func prepare(
+    public init() {}
+
+    public func prepare(
         v: Int,
         J: Double,
         diatomicPotential: (Double) -> Double,
@@ -21,20 +23,11 @@ class InitialStateSampler {
         let BCReducedMassAmu = (massB * massC) / (massB + massC)
         let BCReducedMassAu = BCReducedMassAmu * AtomicUnits.amuToAu
 
-        let rMinBohr = 0.3 * AtomicUnits.angstromToBohr
-        let rMaxBohr = 4.0 * AtomicUnits.angstromToBohr
-
-        let pointCount = 500
-        let gridCount = pointCount - 1
-        let dr = (rMaxBohr - rMinBohr) / Double(pointCount)
-
-        var rGrid = [Double](repeating: 0.0, count: gridCount)
-        var vGrid = [Double](repeating: 0.0, count: gridCount)
-
-        for i in 0..<gridCount {
-            rGrid[i] = (rMinBohr + dr) + Double(i) * dr
-            vGrid[i] = diatomicPotential(rGrid[i])
-        }
+        // H2's Morse curve only crosses V = 0 at 0.384 Angstrom, so the lower
+        // bound must sit inside the repulsive wall; jaxqct's 0.5 Angstrom
+        // default leaves the turning points unbracketed for every bound state
+        let rLowerBohr = 0.3 * AtomicUnits.angstromToBohr
+        let rUpperBohr = 10.0 * AtomicUnits.angstromToBohr
 
         let initialDiatomicState = DiatomicState(
             v: v,
@@ -43,20 +36,20 @@ class InitialStateSampler {
             energy: 0.0
         )
 
-        let (finalDiatomicState, _) = dvrSolve(
+        let (finalDiatomicState, wkbState) = wkbSolve(
             diatomicState: initialDiatomicState,
-            rGrid: rGrid,
-            vGrid: vGrid
+            potentialFn: diatomicPotential,
+            rBounds: (rLowerBohr, rUpperBohr)
         )
 
         self.pool = generateVibrationalPool(
             state: finalDiatomicState,
-            rGrid: rGrid,
-            vGrid: vGrid
+            wkbState: wkbState,
+            potentialFn: diatomicPotential
         )
     }
 
-    func sample(
+    public func sample(
         collisionEnergy: Double,
         impactParameter: Double,
         initialSeparation: Double
@@ -171,129 +164,76 @@ class InitialStateSampler {
         return (positions: positions, momenta: momenta)
     }
 
-    private func interpolatePotential(
-        r: Double,
-        rGrid: [Double],
-        vGrid: [Double]
-    ) -> Double {
-        if r <= rGrid.first! {
-            return vGrid.first!
-        }
-
-        if r >= rGrid.last! {
-            return vGrid.last!
-        }
-
-        var i = 0
-
-        while i < rGrid.count - 1 && r > rGrid[i + 1] {
-            i += 1
-        }
-
-        let rLeft = rGrid[i]
-        let rRight = rGrid[i + 1]
-
-        let t = (r - rLeft) / (rRight - rLeft)
-
-        return vGrid[i] * (1.0 - t) + vGrid[i + 1] * t
-    }
-
     private func effectivePotential(
         r: Double,
         J: Double,
         reducedMass: Double,
-        rGrid: [Double],
-        vGrid: [Double]
+        potentialFn: (Double) -> Double
     ) -> Double {
-        let vPotential = interpolatePotential(r: r, rGrid: rGrid, vGrid: vGrid)
-        let vCentrifugal = (J * (J + 1.0)) / (2.0 * reducedMass * r * r)
+        let vPotential = potentialFn(r)
+        let vCentrifugal = centrifugalLanger(J: J, mu: reducedMass, r: r)
         return vPotential + vCentrifugal
     }
 
     private func calculateRadialForce(
         r: Double,
-        rGrid: [Double],
-        vGrid: [Double],
         J: Double,
-        reducedMass: Double
+        reducedMass: Double,
+        potentialFn: (Double) -> Double
     ) -> Double {
-        let eps: Double = 1.0e-05
+        // wide enough that float32 noise in the GPU potential evaluation
+        // stays subdominant in the central difference
+        let eps: Double = 1.0e-03
 
         return
             -(effectivePotential(
                 r: r + eps,
                 J: J,
                 reducedMass: reducedMass,
-                rGrid: rGrid,
-                vGrid: vGrid
+                potentialFn: potentialFn
             )
             - effectivePotential(
                 r: r - eps,
                 J: J,
                 reducedMass: reducedMass,
-                rGrid: rGrid,
-                vGrid: vGrid
+                potentialFn: potentialFn
             ))
             / (2.0 * eps)
     }
 
     private func generateVibrationalPool(
         state: DiatomicState,
-        rGrid: [Double],
-        vGrid: [Double]
+        wkbState: WKBState,
+        potentialFn: (Double) -> Double
     ) -> [(r: Double, p: Double)] {
-        // unpack
         let reducedMass = state.reducedMass
-        let J = state.J
-        let totalEnergy = state.energy
 
-        // find minima on effective potential
-        var minIndex = 0
-        var minValue = Double.greatestFiniteMagnitude
-
-        for i in 0..<rGrid.count {
-            let value = effectivePotential(
-                r: rGrid[i],
-                J: J,
-                reducedMass: reducedMass,
-                rGrid: rGrid,
-                vGrid: vGrid
-            )
-
-            if value < minValue {
-                minValue = value
-                minIndex = i
-            }
-        }
-
-        let rEq = rGrid[minIndex]
-
-        // initialize semiclassical state
-        var r = rEq
-
-        let kineticEnergyAtEq = totalEnergy - minValue
-
-        guard kineticEnergyAtEq > 0 else {
-            fatalError()
-        }
-
-        var momenta = sqrt(2.0 * reducedMass * kineticEnergyAtEq)
+        // start at the outer turning point with zero momentum, exactly on the
+        // energy shell
+        var r = wkbState.rOut
+        var momenta = 0.0
 
         var pool: [(r: Double, p: Double)] = []
 
         // propagate
         let timeStep = 0.2  // time in atomic unit
-        var hasCrossedNegative = false
+
+        // the finite-difference force integrates a slightly smoothed
+        // potential, so the returning trajectory turns around a hair inside
+        // rOut; terminate once it has crossed the well and comes back within
+        // this tolerance of the starting point
+        let turnTolerance = 1.0e-3  // bohr
+        let rMidWell = 0.5 * (wkbState.rIn + wkbState.rOut)
+        var hasTurned = false
 
         for _ in 0..<20000 {
             pool.append((r, momenta))
 
             let radialForce = calculateRadialForce(
                 r: r,
-                rGrid: rGrid,
-                vGrid: vGrid,
-                J: J,
-                reducedMass: reducedMass
+                J: state.J,
+                reducedMass: reducedMass,
+                potentialFn: potentialFn
             )
 
             // a(t) = f(t) / m
@@ -306,22 +246,23 @@ class InitialStateSampler {
 
             let radialForceNext = calculateRadialForce(
                 r: rNext,
-                rGrid: rGrid,
-                vGrid: vGrid,
-                J: J,
-                reducedMass: reducedMass
+                J: state.J,
+                reducedMass: reducedMass,
+                potentialFn: potentialFn
             )
 
             // p(t + dt) = p(t) + 0.5 * (f(t) + f(t + dt)) * dt
             let momentaNext =
                 momenta + 0.5 * (radialForce + radialForceNext) * timeStep
 
-            if r <= rEq && rNext > rEq {
-                if hasCrossedNegative {
-                    break
-                }
-            } else if r >= rEq && rNext < rEq {
-                hasCrossedNegative = true
+            if rNext < rMidWell {
+                hasTurned = true
+            }
+
+            // one full oscillation ends when the trajectory first returns to
+            // the outer turning point
+            if hasTurned && rNext >= wkbState.rOut - turnTolerance {
+                break
             }
 
             r = rNext
