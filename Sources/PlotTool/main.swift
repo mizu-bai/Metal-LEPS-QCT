@@ -5,7 +5,7 @@ import SwiftUI
 
 // Renders the quasiclassical validation figure:
 //   left  - Morse potential with the WKB-quantized vibrational levels
-//   right - bond-length histograms of the vibrational pool for v = 0 and
+//   right - bond-length histograms of sampled internal states for v = 0 and
 //           v = 8, overlaid with the microcanonical theory P(r) ~ 1/|v(r)|
 //
 // Usage: swift run PlotTool [output.png]
@@ -20,6 +20,23 @@ private let bounds = (
 )
 
 private let kcalPerKJ = 1.0 / 4.184
+
+// small deterministic SplitMix64 generator for reproducible sampling
+private struct SplitMix64: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
 
 private func morsePotential(_ rBohr: Double) -> Double {
     let e = exp(-morseAlpha * (rBohr - morseRe))
@@ -113,8 +130,9 @@ private func theoryLevel(v: Int) -> LevelSegment {
     )
 }
 
-// bond-length histogram of the vibrational pool with the microcanonical
-// theory curve P(r) ~ 1 / sqrt(E - V_eff(r)), normalized to the pool size
+// bond-length histogram of sampled internal (r, p) points with the
+// microcanonical theory curve P(r) ~ 1 / sqrt(E - V_eff(r)), normalized to
+// the sample count
 private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
     let sampler = InitialStateSampler()
     try sampler.prepare(
@@ -138,7 +156,12 @@ private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
 
     var counts = [Int](repeating: 0, count: binCount)
 
-    for point in sampler.pool {
+    // deterministic SplitMix64 stream so the figure is reproducible
+    var rng = SplitMix64(seed: 0x5EED_2026)
+    let sampleCount = 20_000
+
+    for _ in 0..<sampleCount {
+        let point = try sampler.sampleInternal(using: &rng)
         let bin = min(binCount - 1, max(0, Int((point.r - lo) / binWidth)))
         counts[bin] += 1
     }
@@ -182,7 +205,7 @@ private func bondLengthDistribution(v: Int) throws -> ([Bin], [TheoryPoint]) {
             - centrifugalLanger(J: 0.0, mu: reducedMass, r: rMid)
         let predicted =
             kinetic > 0.0
-            ? Double(sampler.pool.count) * binWidth / sqrt(kinetic) / integral
+            ? Double(sampleCount) * binWidth / sqrt(kinetic) / integral
             : 0.0
 
         theory.append(TheoryPoint(id: b, r: rMid * AtomicUnits.bohrToAngstrom, count: predicted))
@@ -273,7 +296,7 @@ struct HistogramChart: View {
             .chartYAxisLabel("Frequency")
             .chartLegend(position: .top, alignment: .leading)
             .chartForegroundStyleScale(
-                domain: ["QCT pool", "Theory 1/|v|"],
+                domain: ["QCT samples", "Theory 1/|v|"],
                 range: [qctColor, Color.black]
             )
         }
@@ -287,7 +310,7 @@ struct HistogramChart: View {
                 yStart: .value("Frequency", 0),
                 yEnd: .value("Frequency", bin.count)
             )
-            .foregroundStyle(by: .value("Series", "QCT pool"))
+            .foregroundStyle(by: .value("Series", "QCT samples"))
         }
     }
 

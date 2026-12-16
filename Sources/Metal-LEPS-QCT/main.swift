@@ -135,28 +135,38 @@ nonisolated(unsafe) var momentaBatch = [simd_float3](
     count: trajectoryCount * 3
 )
 
-DispatchQueue.concurrentPerform(
-    iterations: trajectoryCount,
-    execute: { t in
-        autoreleasepool {
-            let (initialPositions, initialMomenta) = try! sampler.sample(
-                collisionEnergy: collisionEnergy,
-                impactParameter: impactParameter,
-                initialSeparation: initialSeparation
-            )
+positionsBatch.withUnsafeMutableBufferPointer { posBuf in
+    momentaBatch.withUnsafeMutableBufferPointer { momBuf in
+        // immutable copies of the buffer pointers so the concurrently
+        // executing closure captures them without inout exclusivity issues;
+        // each iteration writes a disjoint 3-element slice
+        nonisolated(unsafe) let posPtr = posBuf
+        nonisolated(unsafe) let momPtr = momBuf
 
-            let offset = t * 3
+        DispatchQueue.concurrentPerform(
+            iterations: trajectoryCount,
+            execute: { t in
+                autoreleasepool {
+                    let (initialPositions, initialMomenta) = try! sampler.sample(
+                        collisionEnergy: collisionEnergy,
+                        impactParameter: impactParameter,
+                        initialSeparation: initialSeparation
+                    )
 
-            positionsBatch[offset + 0] = initialPositions[0]
-            positionsBatch[offset + 1] = initialPositions[1]
-            positionsBatch[offset + 2] = initialPositions[2]
+                    let offset = t * 3
 
-            momentaBatch[offset + 0] = initialMomenta[0]
-            momentaBatch[offset + 1] = initialMomenta[1]
-            momentaBatch[offset + 2] = initialMomenta[2]
-        }
+                    posPtr[offset + 0] = initialPositions[0]
+                    posPtr[offset + 1] = initialPositions[1]
+                    posPtr[offset + 2] = initialPositions[2]
+
+                    momPtr[offset + 0] = initialMomenta[0]
+                    momPtr[offset + 1] = initialMomenta[1]
+                    momPtr[offset + 2] = initialMomenta[2]
+                }
+            }
+        )
     }
-)
+}
 
 // propagation
 let integrator = try VelocityVerletIntegrator(
@@ -189,28 +199,29 @@ var nonReactiveCount = 0  // A + BC -> A + BC
 var reactiveABCount = 0  // A + BC -> AB + C
 var reactiveACCount = 0  // A + BC -> AC + B
 var dissociationCount = 0  // A + BC -> A + B + C
-
-let rBonded: Float = 2.2  // Angstrom
+var unresolvedCount = 0  // still interacting or not yet separated
 
 for t in 0..<trajectoryCount {
     let offset = t * 3
 
-    let rA = positionsBatch[offset + 0]
-    let rB = positionsBatch[offset + 1]
-    let rC = positionsBatch[offset + 2]
+    let channel = try classifyTrajectory(
+        positions: Array(positionsBatch[offset..<(offset + 3)]),
+        momenta: Array(momentaBatch[offset..<(offset + 3)]),
+        masses: massesAmu,
+        parameters: parameters
+    )
 
-    let rAB = simd_distance(rA, rB)
-    let rBC = simd_distance(rB, rC)
-    let rAC = simd_distance(rA, rC)
-
-    if rAB < rBonded {
-        reactiveABCount += 1
-    } else if rAC < rBonded {
-        reactiveACCount += 1
-    } else if rBC < rBonded {
+    switch channel {
+    case .nonReactiveBC:
         nonReactiveCount += 1
-    } else {
+    case .reactiveAB:
+        reactiveABCount += 1
+    case .reactiveAC:
+        reactiveACCount += 1
+    case .dissociation:
         dissociationCount += 1
+    case .unresolvedComplex:
+        unresolvedCount += 1
     }
 }
 
@@ -222,9 +233,10 @@ print("Trajectory Count: \(trajectoryCount)")
 print("Collision Energy: \(collisionEnergy) kJ/mol")
 print("Impact Parameter: \(impactParameter) Angstrom")
 print()
-print("A + BC -> A + BC    : \(nonReactiveCount)")
-print("A + BC -> AB + C    : \(reactiveABCount)")
-print("A + BC -> AC + B    : \(reactiveACCount)")
-print("A + BC -> A + B + C : \(dissociationCount)")
+print("A + BC -> A + BC      : \(nonReactiveCount)")
+print("A + BC -> AB + C      : \(reactiveABCount)")
+print("A + BC -> AC + B      : \(reactiveACCount)")
+print("A + BC -> A + B + C   : \(dissociationCount)")
+print("Unresolved / Complex  : \(unresolvedCount)")
 print()
 print("Reaction Probability: \(reactionProbability * 100.0) %")

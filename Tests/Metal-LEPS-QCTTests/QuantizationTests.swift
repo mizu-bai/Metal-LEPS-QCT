@@ -3,6 +3,24 @@ import Testing
 
 @testable import LEPSQCTCore
 
+// Small deterministic SplitMix64 generator so every sampling test is 100%
+// reproducible; shared with the GPU physics tests in this module.
+struct SeededGenerator: RandomNumberGenerator {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
+
 // Model systems with exactly known quantum spectra, used as oracles for the
 // WKB and DVR solvers and the vibrational sampling. All quantities in atomic
 // units unless noted.
@@ -189,6 +207,77 @@ struct WKBSolverTests {
         // this potential (worst case ~1.3e-6 Hartree at v = 5)
         #expect(abs(wkb.energy - dvr) < 5.0e-6)
     }
+
+    // rotating states: the WKB solver quantizes on Morse + (J+1/2)^2 Langer
+    // centrifugal; the DVR receives the same effective potential through its
+    // grid (its own J(J+1) term vanishes at J = 0)
+    @Test("rotating Morse levels agree with DVR on the Langer potential", arguments: [1.0, 5.0, 10.0])
+    func rotatingMorseAgainstDVR(J: Double) throws {
+        let state = DiatomicState(v: 0, J: J, reducedMass: reducedMass, energy: 0.0)
+
+        let (wkb, turningPoints) = try wkbSolve(
+            diatomicState: state,
+            potentialFn: morsePotential,
+            rBounds: morseBounds
+        )
+
+        let dvr = try dvrEnergy(
+            v: 0,
+            potential: {
+                morsePotential($0) + centrifugalLanger(J: J, mu: reducedMass, r: $0)
+            },
+            rMin: 0.25 * AtomicUnits.angstromToBohr,
+            rMax: 6.0 * AtomicUnits.angstromToBohr,
+            pointCount: 800
+        )
+
+        // Morse + Langer centrifugal is no longer a pure Morse potential, so
+        // WKB carries a genuine second-order (O(hbar^4), Dunham Y_00) shift
+        // against the exact DVR spectrum (~2.3e-6 Hartree at J = 5); the
+        // 50-node quadrature itself is converged to < 1e-12 Hartree
+        #expect(abs(wkb.energy - dvr) < 2.0e-5)
+        #expect(turningPoints.rIn < turningPoints.rOut)
+        #expect(wkb.energy < 0.0)
+    }
+
+    @Test("near-dissociation level v = 16 is bound")
+    func nearDissociationBound() throws {
+        let state = DiatomicState(v: 16, J: 0.0, reducedMass: reducedMass, energy: 0.0)
+
+        let (result, turningPoints) = try wkbSolve(
+            diatomicState: state,
+            potentialFn: morsePotential,
+            rBounds: morseBounds
+        )
+
+        // the H2 Morse well holds exactly 17 bound levels (v = 0...16); the
+        // last one sits just below the dissociation asymptote
+        #expect(result.energy < 0.0)
+        #expect(result.energy > -1.0e-3)
+        #expect(turningPoints.rIn < turningPoints.rOut)
+        #expect(turningPoints.rOut < morseBounds.1)
+    }
+
+    @Test("unbound level v = 17 throws wkbRootNotFound")
+    func nearDissociationUnbound() {
+        let state = DiatomicState(v: 17, J: 0.0, reducedMass: reducedMass, energy: 0.0)
+
+        do {
+            _ = try wkbSolve(
+                diatomicState: state,
+                potentialFn: morsePotential,
+                rBounds: morseBounds
+            )
+            Issue.record("expected wkbRootNotFound for the unbound level v = 17")
+        } catch let error as LEPSQCTError {
+            guard case .wkbRootNotFound = error else {
+                Issue.record("expected wkbRootNotFound, got \(error)")
+                return
+            }
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+    }
 }
 
 @Suite("Vibrational sampling")
@@ -196,11 +285,13 @@ struct VibrationalSamplingTests {
 
     private let masses = [1.008, 1.008, 1.008]
 
-    private func makeSampler() throws -> (InitialStateSampler, DiatomicState, WKBState) {
+    private func makeSampler(v: Int = 0, J: Double = 0.0) throws -> (
+        InitialStateSampler, DiatomicState, WKBState
+    ) {
         let sampler = InitialStateSampler()
         try sampler.prepare(
-            v: 0,
-            J: 0.0,
+            v: v,
+            J: J,
             diatomicPotential: morsePotential,
             masses: masses
         )
@@ -210,8 +301,8 @@ struct VibrationalSamplingTests {
 
         let (quantized, turningPoints) = try wkbSolve(
             diatomicState: DiatomicState(
-                v: 0,
-                J: 0.0,
+                v: v,
+                J: J,
                 reducedMass: bcReducedMass,
                 energy: 0.0
             ),
@@ -222,32 +313,42 @@ struct VibrationalSamplingTests {
         return (sampler, quantized, turningPoints)
     }
 
-    @Test("pool points lie on the quantized energy shell")
-    func poolEnergyConservation() throws {
-        let (sampler, quantized, turningPoints) = try makeSampler()
+    @Test(
+        "sampled internal points lie on the Langer WKB energy shell",
+        arguments: [0, 8, 16]
+    )
+    func internalEnergyConservation(v: Int) throws {
+        let (sampler, quantized, turningPoints) = try makeSampler(v: v)
 
-        #expect(!sampler.pool.isEmpty)
+        // the published inspection state must match the independent solve
+        #expect(sampler.quantizedState?.energy == quantized.energy)
+        #expect(sampler.wkbState?.rIn == turningPoints.rIn)
+        #expect(sampler.wkbState?.rOut == turningPoints.rOut)
 
+        var rng = SeededGenerator(seed: 0x1234_5678)
         var maxDeviation = 0.0
         var minR = Double.greatestFiniteMagnitude
         var maxR = -Double.greatestFiniteMagnitude
 
-        for point in sampler.pool {
+        for _ in 0..<2000 {
+            let point = try sampler.sampleInternal(using: &rng)
+
             minR = min(minR, point.r)
             maxR = max(maxR, point.r)
 
             let total = point.p * point.p / (2.0 * reducedMass)
-                + morsePotential(point.r) + langerCentrifugal(point.r)
+                + morsePotential(point.r)
+                + centrifugalLanger(J: 0.0, mu: reducedMass, r: point.r)
 
             maxDeviation = max(maxDeviation, abs(total - quantized.energy))
         }
 
-        #expect(maxDeviation < 1.0e-6)
-        #expect(minR >= turningPoints.rIn - 1.0e-3)
-        #expect(maxR <= turningPoints.rOut + 1.0e-3)
+        #expect(maxDeviation < 1.0e-5)
+        #expect(minR >= turningPoints.rIn)
+        #expect(maxR <= turningPoints.rOut)
     }
 
-    @Test("sampled BC pair sits on the quantized shell, collision energy and COM preserved")
+    @Test("sampled BC pair sits on the Langer shell with the exact 3D embedding offset")
     func sampledInitialState() throws {
         let (sampler, quantized, _) = try makeSampler()
 
@@ -256,15 +357,19 @@ struct VibrationalSamplingTests {
 
         // momenta are amu * Angstrom / fs; 1 amu * Angstrom^2 / fs^2 = 1e4 kJ/mol
         var maxShellDeviation = 0.0  // Hartree
+        var maxOffsetDeviation = 0.0  // Hartree
         var maxCollisionDeviation: Float = 0.0  // kJ/mol
         var maxMomentum: Float = 0.0  // amu * Angstrom / fs
         var maxComPosition: Float = 0.0  // Angstrom
+
+        var rng = SeededGenerator(seed: 0xABCD_1234)
 
         for _ in 0..<200 {
             let (positions, momenta) = try sampler.sample(
                 collisionEnergy: 60.0,
                 impactParameter: 0.0,
-                initialSeparation: 10.0
+                initialSeparation: 10.0,
+                using: &rng
             )
 
             maxMomentum = max(
@@ -286,31 +391,125 @@ struct VibrationalSamplingTests {
                 maxCollisionDeviation, abs(collisionEnergy - 60.0)
             )
 
-            // BC internal energy in the BC center-of-mass frame; the sampler
-            // quantizes on the Langer effective potential but hands the
-            // trajectory no centrifugal at J = 0, so the pair sits below E_v
-            // by the Langer term evaluated at its separation
-            let vBCcm = (momenta[1] + momenta[2]) / Float(masses[1] + masses[2])
+            // BC internal energy in the BC center-of-mass frame. The sampler
+            // quantizes on the Langer effective potential, but the 3D
+            // embedding carries no centrifugal term at J = 0, so the true
+            // embedded energy E_3D must sit below E_WKB by exactly the
+            // Langer term 1 / (8 mu r^2) at the sampled separation
             let kinetic =
-                (simd_length_squared(momenta[1] - Float(masses[1]) * vBCcm)
+                (simd_length_squared(momenta[1] - Float(masses[1]) * vBC)
                     / (2.0 * Float(masses[1]))
-                    + simd_length_squared(momenta[2] - Float(masses[2]) * vBCcm)
+                    + simd_length_squared(momenta[2] - Float(masses[2]) * vBC)
                         / (2.0 * Float(masses[2]))) * 1.0e4  // kJ/mol
 
             let rBC = Double(simd_distance(positions[1], positions[2]))
             let rAU = rBC * AtomicUnits.angstromToBohr
 
-            let bcEnergy = Double(kinetic) * AtomicUnits.kJPerMolToHartree
-                + morsePotential(rAU) + langerCentrifugal(rAU)  // Hartree
+            let embeddedEnergy = Double(kinetic) * AtomicUnits.kJPerMolToHartree
+                + morsePotential(rAU)  // Hartree, bare potential
+            let langerOffset = langerCentrifugal(rAU)
 
             maxShellDeviation = max(
-                maxShellDeviation, abs(bcEnergy - quantized.energy)
+                maxShellDeviation,
+                abs(embeddedEnergy + langerOffset - quantized.energy)
+            )
+            maxOffsetDeviation = max(
+                maxOffsetDeviation,
+                abs((quantized.energy - embeddedEnergy) - langerOffset)
             )
         }
 
         #expect(maxShellDeviation < 1.0e-5)
+        #expect(maxOffsetDeviation < 1.0e-5)
         #expect(maxCollisionDeviation < 1.0e-3)
         #expect(maxMomentum < 1.0e-6)
         #expect(maxComPosition < 1.0e-5)
+    }
+
+    @Test("seeded sampling is fully deterministic")
+    func seededDeterminism() throws {
+        let (sampler, _, _) = try makeSampler()
+
+        var rngA = SeededGenerator(seed: 42)
+        var rngB = SeededGenerator(seed: 42)
+
+        for _ in 0..<50 {
+            let a = try sampler.sample(
+                collisionEnergy: 60.0,
+                impactParameter: 1.0,
+                initialSeparation: 10.0,
+                using: &rngA
+            )
+            let b = try sampler.sample(
+                collisionEnergy: 60.0,
+                impactParameter: 1.0,
+                initialSeparation: 10.0,
+                using: &rngB
+            )
+
+            #expect(a.positions == b.positions)
+            #expect(a.momenta == b.momenta)
+        }
+    }
+
+    @Test("J = 5 sampling carries the rigid-rotor angular momentum and isotropic normals")
+    func rotationalSampling() throws {
+        let J = 5.0
+        let (sampler, _, _) = try makeSampler(v: 0, J: J)
+
+        // expected |L_BC| in amu * Angstrom^2 / fs, the units of the sampled
+        // phase space; the 3D embedding uses sqrt(J(J+1)), not Langer
+        let expectedL = sqrt(J * (J + 1.0)) * AtomicUnits.auToAmu
+            * AtomicUnits.bohrToAngstrom * AtomicUnits.bohrToAngstrom
+            / AtomicUnits.auToFs
+
+        var rng = SeededGenerator(seed: 0x05EED_0005)
+        let sampleCount = 4000
+
+        var maxLDeviation = 0.0
+        var meanNormal = simd_double3.zero
+        var meanSquare = simd_double3.zero
+        var meanFourth = simd_double3.zero
+
+        for _ in 0..<sampleCount {
+            let (positions, momenta) = try sampler.sample(
+                collisionEnergy: 60.0,
+                impactParameter: 0.0,
+                initialSeparation: 10.0,
+                using: &rng
+            )
+
+            let rBC = simd_double3(positions[1]) - simd_double3(positions[2])
+            // relative momentum of the BC pair, invariant under the COM boost
+            let pRel = (masses[2] * simd_double3(momenta[1])
+                - masses[1] * simd_double3(momenta[2])) / (masses[1] + masses[2])
+
+            let angularMomentum = simd_cross(rBC, pRel)
+            let magnitude = simd_length(angularMomentum)
+
+            maxLDeviation = max(maxLDeviation, abs(magnitude - expectedL))
+
+            // L_BC points along the rotation-plane normal by construction
+            let normal = angularMomentum / magnitude
+            meanNormal += normal
+            meanSquare += normal * normal
+            let squared = normal * normal
+            meanFourth += squared * squared
+        }
+
+        meanNormal /= Double(sampleCount)
+        meanSquare /= Double(sampleCount)
+        meanFourth /= Double(sampleCount)
+
+        #expect(maxLDeviation < 2.0e-6)
+
+        // isotropic normals: zero mean, <n_i^2> = 1/3, <n_i^4> = 1/5; the
+        // fourth moment catches the 2x diagonal bias of cube-rejection
+        // rotation-plane sampling, which leaves the second moment at 1/3
+        for i in 0..<3 {
+            #expect(abs(meanNormal[i]) < 0.03)
+            #expect(abs(meanSquare[i] - 1.0 / 3.0) < 0.02)
+            #expect(abs(meanFourth[i] - 1.0 / 5.0) < 0.02)
+        }
     }
 }

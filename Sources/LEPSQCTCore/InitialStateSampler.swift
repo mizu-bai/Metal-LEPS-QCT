@@ -2,9 +2,24 @@ import Foundation
 import simd
 
 public class InitialStateSampler {
-    private var J: Double = 0.0
-    private var masses: [Double] = []
-    public var pool: [(r: Double, p: Double)] = []
+    // immutable sampling tables built by prepare(...); sample(...) only reads
+    // them, so concurrent sampling after preparation is thread-safe
+    private struct PreparedState {
+        let J: Double
+        let masses: [Double]
+        let reducedMass: Double  // BC reduced mass, atomic units
+        let energy: Double  // WKB level energy, Hartree
+        let rMid: Double  // bohr
+        let rDiff: Double  // bohr
+        let thetaGrid: [Double]
+        let vEffGrid: [Double]
+        let cdf: [Double]
+    }
+
+    private var preparedState: PreparedState?
+
+    public private(set) var quantizedState: DiatomicState?
+    public private(set) var wkbState: WKBState?
 
     public init() {}
 
@@ -12,7 +27,9 @@ public class InitialStateSampler {
         v: Int,
         J: Double,
         diatomicPotential: (Double) -> Double,
-        masses: [Double]
+        masses: [Double],
+        rBounds: (Double, Double)? = nil,
+        numGridPoints: Int = 1000
     ) throws {
         guard masses.count == 3 else {
             throw LEPSQCTError.invalidAtomCount(
@@ -37,51 +54,146 @@ public class InitialStateSampler {
             )
         }
 
+        guard numGridPoints >= 16 else {
+            throw LEPSQCTError.invalidParameter(
+                "numGridPoints must be at least 16"
+            )
+        }
+
         let massB = masses[1]
         let massC = masses[2]
 
-        let BCReducedMassAmu = (massB * massC) / (massB + massC)
-        let BCReducedMassAu = BCReducedMassAmu * AtomicUnits.amuToAu
+        let bcReducedMassAu = (massB * massC) / (massB + massC)
+            * AtomicUnits.amuToAu
 
         // H2's Morse curve only crosses V = 0 at 0.384 Angstrom, so the lower
         // bound must sit inside the repulsive wall; jaxqct's 0.5 Angstrom
         // default leaves the turning points unbracketed for every bound state
-        let rLowerBohr = 0.3 * AtomicUnits.angstromToBohr
-        let rUpperBohr = 10.0 * AtomicUnits.angstromToBohr
-
-        let initialDiatomicState = DiatomicState(
-            v: v,
-            J: J,
-            reducedMass: BCReducedMassAu,
-            energy: 0.0
+        let bounds = rBounds ?? (
+            0.3 * AtomicUnits.angstromToBohr, 10.0 * AtomicUnits.angstromToBohr
         )
 
-        let (finalDiatomicState, wkbState) = try wkbSolve(
-            diatomicState: initialDiatomicState,
+        let (quantized, wkb) = try wkbSolve(
+            diatomicState: DiatomicState(
+                v: v,
+                J: J,
+                reducedMass: bcReducedMassAu,
+                energy: 0.0
+            ),
             potentialFn: diatomicPotential,
-            rBounds: (rLowerBohr, rUpperBohr)
+            rBounds: bounds
         )
 
-        let pool = generateVibrationalPool(
-            state: finalDiatomicState,
-            wkbState: wkbState,
-            potentialFn: diatomicPotential
-        )
+        // angle-variable CDF: r(theta) = rMid + rDiff * cos(theta) with
+        // theta in [0, pi]; the classical radial density P(r) ~ 1/|v(r)|
+        // becomes P(theta) ~ sin(theta) / sqrt(E - V_eff(r(theta)))
+        let eps = 1.0e-5
+        let rMid = 0.5 * (wkb.rIn + wkb.rOut)
+        let rDiff = 0.5 * (wkb.rOut - wkb.rIn)
 
-        // publish state only after validation and the WKB solve succeeded
-        self.J = J
-        self.masses = masses
-        self.pool = pool
+        var thetaGrid = [Double](repeating: 0.0, count: numGridPoints)
+        var vEffGrid = [Double](repeating: 0.0, count: numGridPoints)
+        var pdf = [Double](repeating: 0.0, count: numGridPoints)
+
+        for i in 0..<numGridPoints {
+            let theta = eps + (Double.pi - 2.0 * eps) * Double(i)
+                / Double(numGridPoints - 1)
+            let r = rMid + rDiff * cos(theta)
+
+            thetaGrid[i] = theta
+            // evaluated once here so sample() never calls the potential again
+            vEffGrid[i] = diatomicPotential(r)
+                + centrifugalLanger(J: J, mu: bcReducedMassAu, r: r)
+            pdf[i] = sin(theta) / sqrt(max(quantized.energy - vEffGrid[i], 1.0e-14))
+        }
+
+        // normalized trapezoidal CDF over the uniform theta grid
+        var cdf = [Double](repeating: 0.0, count: numGridPoints)
+
+        for i in 1..<numGridPoints {
+            cdf[i] = cdf[i - 1] + 0.5 * (pdf[i - 1] + pdf[i])
+                * (thetaGrid[i] - thetaGrid[i - 1])
+        }
+
+        let norm = cdf[numGridPoints - 1]
+
+        for i in 0..<numGridPoints {
+            cdf[i] /= norm
+        }
+
+        cdf[numGridPoints - 1] = 1.0
+
+        // publish state only after validation, the WKB solve and the CDF
+        // construction all succeeded
+        self.quantizedState = quantized
+        self.wkbState = wkb
+        self.preparedState = PreparedState(
+            J: J,
+            masses: masses,
+            reducedMass: bcReducedMassAu,
+            energy: quantized.energy,
+            rMid: rMid,
+            rDiff: rDiff,
+            thetaGrid: thetaGrid,
+            vEffGrid: vEffGrid,
+            cdf: cdf
+        )
     }
 
-    public func sample(
+    // one internal (r, p) point of the BC pair in atomic units (bohr, atomic
+    // momentum), drawn from the angle-variable CDF on the Langer WKB shell
+    public func sampleInternal<G: RandomNumberGenerator>(
+        using generator: inout G
+    ) throws -> (r: Double, p: Double) {
+        guard let state = preparedState else {
+            throw LEPSQCTError.notPrepared("InitialStateSampler")
+        }
+
+        let u = Double.random(in: 0.0...1.0, using: &generator)
+
+        // binary search for the CDF bracket [lo, hi] containing u
+        var lo = 0
+        var hi = state.cdf.count - 1
+
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+
+            if state.cdf[mid] <= u {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+
+        let cdfLo = state.cdf[lo]
+        let cdfHi = state.cdf[hi]
+        let fraction = cdfHi > cdfLo ? (u - cdfLo) / (cdfHi - cdfLo) : 0.0
+
+        let theta = state.thetaGrid[lo] + fraction
+            * (state.thetaGrid[hi] - state.thetaGrid[lo])
+        let vEff = state.vEffGrid[lo] + fraction
+            * (state.vEffGrid[hi] - state.vEffGrid[lo])
+
+        let r = state.rMid + state.rDiff * cos(theta)
+        let ke = max(state.energy - vEff, 0.0)
+        let pMag = sqrt(2.0 * state.reducedMass * ke)
+        let sign = Double.random(in: 0.0..<1.0, using: &generator) < 0.5 ? -1.0 : 1.0
+
+        return (r: r, p: sign * pMag)
+    }
+
+    public func sampleInternal() throws -> (r: Double, p: Double) {
+        var generator = SystemRandomNumberGenerator()
+        return try sampleInternal(using: &generator)
+    }
+
+    public func sample<G: RandomNumberGenerator>(
         collisionEnergy: Double,
         impactParameter: Double,
-        initialSeparation: Double
+        initialSeparation: Double,
+        using generator: inout G
     ) throws -> (positions: [simd_float3], momenta: [simd_float3]) {
-        guard !pool.isEmpty, masses.count == 3,
-            let sample = pool.randomElement()
-        else {
+        guard let state = preparedState else {
             throw LEPSQCTError.notPrepared("InitialStateSampler")
         }
 
@@ -104,21 +216,26 @@ public class InitialStateSampler {
         }
 
         // assuming A + BC -> ...
+        let masses = state.masses
+        let J = state.J
+
         let massA = masses[0]
         let massB = masses[1]
         let massC = masses[2]
 
         let totalMass = massA + massB + massC
 
-        let r0 = sample.r * AtomicUnits.bohrToAngstrom
+        let internalSample = try sampleInternal(using: &generator)
+
+        let r0 = internalSample.r * AtomicUnits.bohrToAngstrom
         let p0 =
-            sample.p * AtomicUnits.auToAmu * AtomicUnits.bohrToAngstrom
+            internalSample.p * AtomicUnits.auToAmu * AtomicUnits.bohrToAngstrom
             / AtomicUnits.auToFs
 
         // spherical coordinates
-        let cosTheta = Double.random(in: -1.0...1.0)
+        let cosTheta = Double.random(in: -1.0...1.0, using: &generator)
         let sinTheta = sqrt(1.0 - cosTheta * cosTheta)
-        let phi = Double.random(in: 0.0...(2.0 * Double.pi))
+        let phi = Double.random(in: 0.0...(2.0 * Double.pi), using: &generator)
 
         let e = simd_double3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta)
 
@@ -132,22 +249,22 @@ public class InitialStateSampler {
         var rotationalMomentaC = simd_double3.zero
 
         if J > 0.0 {
-            var randomVector = simd_double3(
-                Double.random(in: -1.0...1.0),
-                Double.random(in: -1.0...1.0),
-                Double.random(in: -1.0...1.0)
+            // deterministic orthonormal basis perpendicular to e, then a
+            // uniform rotation-plane angle: the normal is isotropic on the
+            // sphere and never degenerates when e is collinear with an axis
+            let helper = abs(e.x) < 0.9
+                ? simd_double3(1.0, 0.0, 0.0)
+                : simd_double3(0.0, 1.0, 0.0)
+            let t1 = simd_normalize(simd_cross(e, helper))
+            let t2 = simd_cross(e, t1)
+
+            let psi = Double.random(
+                in: 0.0..<(2.0 * Double.pi),
+                using: &generator
             )
+            let normal = cos(psi) * t1 + sin(psi) * t2
 
-            while simd_length(randomVector) < 1.0e-04 {
-                randomVector = simd_double3(
-                    Double.random(in: -1.0...1.0),
-                    Double.random(in: -1.0...1.0),
-                    Double.random(in: -1.0...1.0)
-                )
-            }
-
-            let normal = simd_normalize(simd_cross(e, randomVector))
-
+            // rigid-rotor angular momentum in the 3D Cartesian embedding
             let L =
                 sqrt(J * (J + 1.0)) * AtomicUnits.auToAmu
                 * AtomicUnits.bohrToAngstrom * AtomicUnits.bohrToAngstrom
@@ -163,7 +280,10 @@ public class InitialStateSampler {
         let relativeMomentaC = vibrationalMomentaC + rotationalMomentaC
 
         // A
-        let impactPhi = Double.random(in: 0...(2.0 * Double.pi))
+        let impactPhi = Double.random(
+            in: 0...(2.0 * Double.pi),
+            using: &generator
+        )
 
         let relativePositionA = simd_double3(
             impactParameter * cos(impactPhi),
@@ -211,111 +331,17 @@ public class InitialStateSampler {
         return (positions: positions, momenta: momenta)
     }
 
-    private func effectivePotential(
-        r: Double,
-        J: Double,
-        reducedMass: Double,
-        potentialFn: (Double) -> Double
-    ) -> Double {
-        let vPotential = potentialFn(r)
-        let vCentrifugal = centrifugalLanger(J: J, mu: reducedMass, r: r)
-        return vPotential + vCentrifugal
-    }
-
-    private func calculateRadialForce(
-        r: Double,
-        J: Double,
-        reducedMass: Double,
-        potentialFn: (Double) -> Double
-    ) -> Double {
-        // wide enough that float32 noise in the GPU potential evaluation
-        // stays subdominant in the central difference
-        let eps: Double = 1.0e-03
-
-        return
-            -(effectivePotential(
-                r: r + eps,
-                J: J,
-                reducedMass: reducedMass,
-                potentialFn: potentialFn
-            )
-            - effectivePotential(
-                r: r - eps,
-                J: J,
-                reducedMass: reducedMass,
-                potentialFn: potentialFn
-            ))
-            / (2.0 * eps)
-    }
-
-    private func generateVibrationalPool(
-        state: DiatomicState,
-        wkbState: WKBState,
-        potentialFn: (Double) -> Double
-    ) -> [(r: Double, p: Double)] {
-        let reducedMass = state.reducedMass
-
-        // start at the outer turning point with zero momentum, exactly on the
-        // energy shell
-        var r = wkbState.rOut
-        var momenta = 0.0
-
-        var pool: [(r: Double, p: Double)] = []
-
-        // propagate
-        let timeStep = 0.2  // time in atomic unit
-
-        // the finite-difference force integrates a slightly smoothed
-        // potential, so the returning trajectory turns around a hair inside
-        // rOut; terminate once it has crossed the well and comes back within
-        // this tolerance of the starting point
-        let turnTolerance = 1.0e-3  // bohr
-        let rMidWell = 0.5 * (wkbState.rIn + wkbState.rOut)
-        var hasTurned = false
-
-        for _ in 0..<20000 {
-            pool.append((r, momenta))
-
-            let radialForce = calculateRadialForce(
-                r: r,
-                J: state.J,
-                reducedMass: reducedMass,
-                potentialFn: potentialFn
-            )
-
-            // a(t) = f(t) / m
-            let acceleration = radialForce / reducedMass
-
-            // x(t + dt) = x(t) + v * dt + 1/2 * a * dt * dt
-            let rNext =
-                r + (momenta / reducedMass) * timeStep + 0.5 * acceleration
-                * timeStep * timeStep
-
-            let radialForceNext = calculateRadialForce(
-                r: rNext,
-                J: state.J,
-                reducedMass: reducedMass,
-                potentialFn: potentialFn
-            )
-
-            // p(t + dt) = p(t) + 0.5 * (f(t) + f(t + dt)) * dt
-            let momentaNext =
-                momenta + 0.5 * (radialForce + radialForceNext) * timeStep
-
-            if rNext < rMidWell {
-                hasTurned = true
-            }
-
-            // one full oscillation ends when the trajectory first returns to
-            // the outer turning point
-            if hasTurned && rNext >= wkbState.rOut - turnTolerance {
-                break
-            }
-
-            r = rNext
-            momenta = momentaNext
-        }
-
-        return pool
+    public func sample(
+        collisionEnergy: Double,
+        impactParameter: Double,
+        initialSeparation: Double
+    ) throws -> (positions: [simd_float3], momenta: [simd_float3]) {
+        var generator = SystemRandomNumberGenerator()
+        return try sample(
+            collisionEnergy: collisionEnergy,
+            impactParameter: impactParameter,
+            initialSeparation: initialSeparation,
+            using: &generator
+        )
     }
 }

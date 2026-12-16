@@ -6,9 +6,13 @@ public struct WKBState {
 }
 
 // WKB/Langer centrifugal barrier: (J + 1/2)^2 / (2 * mu * r^2).
-// WKB quantization replaces J(J+1) with (J+1/2)^2 to correct for the
-// behavior near the turning points; quasiclassical sampling reuses the
-// same effective potential.
+// Convention used throughout this package: WKB quantization and radial CDF
+// sampling run on the Langer effective potential, which replaces J(J+1) with
+// (J+1/2)^2 to correct the behavior near the turning points. The 3D Cartesian
+// embedding instead assigns the rigid-rotor angular momentum
+// L = sqrt(J(J+1)), and the 3-body GPU dynamics use the bare LEPS potential
+// with no centrifugal term at all. Embedded 3D diatomic internal energies
+// therefore sit below E_WKB by the O(hbar^2) difference 1 / (8 * mu * r^2).
 public func centrifugalLanger(
     J: Double,
     mu: Double,
@@ -18,7 +22,8 @@ public func centrifugalLanger(
 }
 
 // Brent-Dekker root finding on [a, b]. Returns nil when f(a) and f(b) do
-// not bracket a root.
+// not bracket a root, when either endpoint is NaN, or when the iteration
+// limit is reached without convergence.
 func brentRoot(
     _ f: (Double) -> Double,
     a: Double,
@@ -29,6 +34,10 @@ func brentRoot(
     var b = b
     var fa = f(a)
     var fb = f(b)
+
+    if fa.isNaN || fb.isNaN {
+        return nil
+    }
 
     if fa * fb > 0.0 {
         return nil
@@ -112,7 +121,9 @@ func brentRoot(
         fb = f(b)
     }
 
-    return b
+    // iteration limit reached without meeting the convergence criterion:
+    // report failure instead of returning an unconverged point
+    return nil
 }
 
 // Golden-section search for the minimum of a unimodal function on [a, b].
@@ -157,6 +168,63 @@ func minimizeScalarBounded(
     let x = 0.5 * (a + b)
 
     return (x, f(x))
+}
+
+// First local maximum of the effective potential beyond the well bottom.
+// Returns (rMaxBound, .infinity) when the potential rises monotonically to
+// the outer bound: no barrier, hence no second well hiding beyond it.
+func findBarrier(
+    vEffective: (Double) -> Double,
+    rEq: Double,
+    rMaxBound: Double
+) -> (rOutMax: Double, vBarrier: Double) {
+    let numScan = 512
+
+    var grid = [Double](repeating: 0.0, count: numScan)
+    var vals = [Double](repeating: 0.0, count: numScan)
+
+    for i in 0..<numScan {
+        grid[i] = rEq + (rMaxBound - rEq) * Double(i) / Double(numScan - 1)
+        vals[i] = vEffective(grid[i])
+    }
+
+    // first point from which the potential falls again by more than
+    // round-off: everything before it belongs to the rise out of the well
+    var runningMax = vals[0]
+    var descentIndex: Int? = nil
+
+    for i in 0..<numScan {
+        runningMax = max(runningMax, vals[i])
+
+        if vals[i] < runningMax - 1.0e-8 * max(1.0, runningMax - vals[0]) {
+            descentIndex = i
+            break
+        }
+    }
+
+    guard let k = descentIndex else {
+        return (rMaxBound, Double.infinity)
+    }
+
+    var iTop = 0
+
+    for i in 0...k {
+        if vals[i] > vals[iTop] {
+            iTop = i
+        }
+    }
+
+    // refine the maximum on the grid interval around the peak
+    let refinement = minimizeScalarBounded(
+        { -vEffective($0) },
+        a: grid[max(iTop - 1, 0)],
+        b: grid[min(iTop + 1, numScan - 1)],
+        xtol: 1.0e-10
+    )
+
+    let rBarrier = refinement.x
+
+    return (rBarrier, vEffective(rBarrier))
 }
 
 // WKB (Bohr-Sommerfeld) vibrational quantization on the Langer-corrected
@@ -212,20 +280,58 @@ public func wkbSolve(
             + centrifugalLanger(J: diatomicState.J, mu: reducedMass, r: r)
     }
 
+    // at high J the centrifugal barrier separates the bound well from the
+    // outer asymptote, so V_eff is not unimodal on the full rBounds; locate
+    // the well on a coarse grid first, then refine inside the bracketing
+    // interval so the golden-section search stays unimodal
+    let numMinScan = 256
+
+    var minGrid = [Double](repeating: 0.0, count: numMinScan)
+    var minVals = [Double](repeating: 0.0, count: numMinScan)
+    var iMin = 0
+
+    for i in 0..<numMinScan {
+        minGrid[i] = rBounds.0 + (rBounds.1 - rBounds.0) * Double(i)
+            / Double(numMinScan - 1)
+        minVals[i] = vEffective(minGrid[i])
+
+        if minVals[i] < minVals[iMin] {
+            iMin = i
+        }
+    }
+
     let minimum = minimizeScalarBounded(
         vEffective,
-        a: rBounds.0,
-        b: rBounds.1,
+        a: minGrid[max(iMin - 1, 0)],
+        b: minGrid[min(iMin + 1, numMinScan - 1)],
         xtol: 1.0e-10
     )
 
     let rEq = minimum.x
     let eMin = minimum.value
 
-    // cap the search bracket at the lower boundary energy: for confining
-    // potentials the outer boundary energy would otherwise lie beyond the
-    // domain where turning points exist
-    let eMax = min(vEffective(rBounds.0), vEffective(rBounds.1))
+    // bound-state ceiling: the lowest of the inner wall, the bare-potential
+    // asymptote at the outer bound (a centrifugal barrier above the asymptote
+    // only traps shape resonances), and the first centrifugal barrier top
+    let (rOutMax, vBarrier) = findBarrier(
+        vEffective: vEffective,
+        rEq: rEq,
+        rMaxBound: rBounds.1
+    )
+
+    let vWall = vEffective(rBounds.0)
+    let vAsym = potentialFn(rBounds.1)
+    let limit = min(vWall, vAsym, vBarrier)
+    let eCeiling = limit - 1.0e-6
+
+    guard rBounds.0 < rEq, rEq < rOutMax, eCeiling > eMin else {
+        throw LEPSQCTError.wkbRootNotFound(
+            v: diatomicState.v,
+            J: diatomicState.J,
+            eMin: eMin,
+            eMax: eCeiling
+        )
+    }
 
     func findTurningPoints(_ energy: Double) -> (rIn: Double, rOut: Double)? {
         let rIn = brentRoot(
@@ -235,10 +341,12 @@ public func wkbSolve(
             xtol: 1.0e-12
         )
 
+        // the outer turning point is searched only up to the barrier top, so
+        // a level below a barrier can never pick up a turning point beyond it
         let rOut = brentRoot(
             { r in vEffective(r) - energy },
             a: rEq,
-            b: rBounds.1,
+            b: rOutMax,
             xtol: 1.0e-12
         )
 
@@ -262,11 +370,11 @@ public func wkbSolve(
         wNodes[i] = (Double.pi / Double(numNodes + 1)) * sin(theta) * sin(theta)
     }
 
-    func calculateQuantumNumber(fromEnergy energy: Double) -> Double {
+    func calculateQuantumNumber(fromEnergy energy: Double) -> Double? {
         guard let turningPoints = findTurningPoints(energy) else {
-            // keeps the outer bracket valid when the turning points fail,
-            // mirroring jaxqct's wkb_solve sentinel
-            return -100.0
+            // no classical turning points at this energy: past the barrier,
+            // outside rBounds, or below the well bottom
+            return nil
         }
 
         let rIn = turningPoints.rIn
@@ -294,14 +402,74 @@ public func wkbSolve(
 
     let targetQuantumNumber = Double(diatomicState.v)
 
+    // v(E) grows monotonically with E, so one cosine-spaced scan between the
+    // well bottom and the ceiling brackets the target level; the grid is
+    // dense at both ends where v(E) changes fastest (the square-root onset
+    // at the bottom, the level crowding near the top)
+    let numScan = 128
+
+    var eScan = [Double](repeating: 0.0, count: numScan)
+    var vScan = [Double](repeating: 0.0, count: numScan)
+    var validCount = 0
+
+    for k in 0..<numScan {
+        // the first point sits a hair above the minimum, where v -> -1/2
+        let s =
+            k == 0
+            ? 1.0e-6
+            : 0.5 * (1.0 - cos(Double.pi * Double(k) / Double(numScan - 1)))
+
+        eScan[k] = eMin + (eCeiling - eMin) * s
+
+        guard let v = calculateQuantumNumber(fromEnergy: eScan[k]) else {
+            break
+        }
+
+        vScan[k] = v
+        validCount = k + 1
+
+        // every level up to the target is bracketed by a strict sign change
+        // once the scan has gone past it: no need to climb to the ceiling
+        if k >= 1 && v >= targetQuantumNumber + 1.0e-3 {
+            break
+        }
+    }
+
+    // quadrature jitter must never make v(E) decrease, or the located
+    // bracket could lack a sign change
+    for k in 1..<max(validCount, 1) {
+        vScan[k] = max(vScan[k], vScan[k - 1])
+    }
+
+    var bracketIndex: Int? = nil
+
+    for k in 0..<validCount {
+        if vScan[k] >= targetQuantumNumber {
+            bracketIndex = k
+            break
+        }
+    }
+
+    guard let k = bracketIndex, k > 0 else {
+        throw LEPSQCTError.wkbRootNotFound(
+            v: diatomicState.v,
+            J: diatomicState.J,
+            eMin: eMin,
+            eMax: eCeiling
+        )
+    }
+
     let eOpt = brentRoot(
-        {
-            energy in
-            calculateQuantumNumber(fromEnergy: energy) - targetQuantumNumber
+        { energy in
+            guard let v = calculateQuantumNumber(fromEnergy: energy) else {
+                return Double.nan
+            }
+
+            return v - targetQuantumNumber
         },
-        a: eMin + 1.0e-08,
-        b: eMax - 1.0e-08,
-        xtol: 1.0e-10
+        a: eScan[k - 1],
+        b: eScan[k],
+        xtol: 1.0e-12
     )
 
     guard let eOpt = eOpt else {
@@ -309,7 +477,7 @@ public func wkbSolve(
             v: diatomicState.v,
             J: diatomicState.J,
             eMin: eMin,
-            eMax: eMax
+            eMax: eCeiling
         )
     }
 

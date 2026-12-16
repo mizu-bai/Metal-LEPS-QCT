@@ -18,6 +18,15 @@ struct LEPSPotential {
 
     static constexpr constant uint atomCount = 3;
 
+    // Morse energy of an isolated diatom at separation r (Angstrom), kJ/mol;
+    // used by the sealing logic to decide whether a close pair is bound
+    inline float calculateDiatomicEnergy(float r) const {
+        float x = r - parameters.r_e;
+        float exp1 = exp(-parameters.alpha * x);
+        float exp2 = exp1 * exp1;
+        return parameters.De * (exp2 - 2.0f * exp1);
+    }
+
     // calculate the Coulomb (Q) and Exchange (J) integrals
     inline void calculatePairIntegrals(float r, thread float& Q, thread float& J) const {
         // unpack
